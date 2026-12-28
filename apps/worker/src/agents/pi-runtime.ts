@@ -1,13 +1,13 @@
 import { hasDispatched, recordTurnFinish, recoverPlannedDeliveries, turnCompletion } from "./delivery-state";
 import { BACKGROUND_CONTEXT, awaitWithContext, withAbortSignal } from "@earendil-works/chord/context";
-import { ConversationConfig, GenerationTask, Harness, ToolTask, createRegistry, defineDocFamily, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
+import { GenerationTask, Harness, ToolTask, configure, createRegistry, defineDocFamily, defineExtension, hook, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { createPiModels, type PiCompletionClient, type ModelMessage } from "@mikan-utsushi/model-provider";
 import { DurableSqliteDatabase, cleanupExecution } from "./pi-storage";
 import { MEMORY_TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION, hashAuditIdentifier, sanitizeAuditToolName, summarizeToolArguments, summarizeToolResult } from "./tool-runtime";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
 
-const AttemptLink = defineDocFamily<{conversationId:number},number>({kind:"app.qq-attempt-link",version:1,scope:"session",family:true,initial:conversationId=>({conversationId})});
+const AttemptLink = defineDocFamily<{conversationId:number},number>({kind:"app.qq-attempt-link",version:1,scope:"session",family:true,initial:conversationId=>({conversationId}),checkpointWhen:()=>true});
 const definitions = [...MEMORY_TOOL_DEFINITIONS,...WEB_TOOL_DEFINITIONS,SEND_MESSAGE_TOOL_DEFINITION,FINISH_TURN_TOOL_DEFINITION];
 export interface PiRuntimeOptions {
   model: string;
@@ -42,31 +42,12 @@ export class PiRuntime {
       host.debug("model_request",prepared,round);
       return prepared;
     },onResponse:result=>{host.debug("model_response",result,host.rounds());}});
-    registry.hooks.add(GenerationTask,{
-      onYield:()=>({continue:"Your ordinary assistant text was NOT sent to QQ. Use send_message({content}) to deliver it; do not repeat already delivered messages. Continue using tools if needed, then call finish_turn({}) to end this turn. If no reply is needed, call finish_turn now."}),
-      afterResponse:async(message,api)=>{
-        for (const [index,call] of message.content.entries()) {
-          if (call.type === "toolCall" && !definitions.some(definition=>definition.function.name === call.name)) {
-            await host.auditRejectedCall(call,`${api.taskId}:${index}`);
-          }
-        }
-      },
-    });
-    registry.hooks.add(ToolTask,{beforeTool:(_call,api)=>{
-      host.assertActive();
-      const record = storage.sql.exec<{record:string}>("SELECT record FROM tasks WHERE id=?",api.taskId).toArray()[0];
-      const task = JSON.parse(record!.record) as {input:{assistant:number}};
-      const entry = storage.sql.exec<{record:string}>("SELECT record FROM entries WHERE id=?",task.input.assistant).toArray()[0];
-      const assistant = JSON.parse(entry!.record) as {model?:Array<{content:Array<{type:string;name?:string}>}>};
-      const calls = assistant.model?.[0]?.content.filter(part=>part.type === "toolCall") ?? [];
-      if (calls.length > 1 && calls.some(call=>call.name === "send_message" || call.name === "finish_turn")) return {block:"send_message and finish_turn must each be the only tool in their response"};
-      return undefined;
-    },afterTool:async(call,result,api)=>{
-      if (result.isError) await host.auditRejectedCall(call,String(api.taskId));
-      return undefined;
-    }});
-    for (const definition of definitions) registry.tools.add({name:definition.function.name,description:definition.function.description ?? "",
-      parameters:definition.function.parameters as ToolRegistration["parameters"],replay:"safe",executionMode:"sequential",
+    const tools:ToolRegistration[] = definitions.map(definition=>({
+      name:definition.function.name,
+      description:definition.function.description ?? "",
+      parameters:definition.function.parameters as ToolRegistration["parameters"],
+      replay:"safe",
+      executionMode:"sequential",
       execute:async(args,api,context)=>{
         const attempt = host.assertActive();
         const call = {id:api.callId,type:"function" as const,function:{name:definition.function.name,arguments:JSON.stringify(args)}};
@@ -79,10 +60,52 @@ export class PiRuntime {
           ...options.identity,signal:AbortSignal.any([context.abortSignal ?? host.controller!.signal,host.controller!.signal])});
         const value:unknown = JSON.parse(result.content),failed = typeof value === "object" && value !== null && "error" in value;
         storage.sql.exec("UPDATE qq_tool_audit SET status=?,result_meta_json=?,completed_at=? WHERE turn_hash=? AND task_hash=?",failed?"failed":"completed",summarizeToolResult(name,result.content),Date.now(),turnHash,taskHash);
-        return {content:[{type:"text",text:result.content}],isError:failed,...(result.terminal ? {control:{terminate:true as const}} : {})};
-      }});
+        return {output:[{type:"text",text:result.content}],isError:failed,...(result.terminal ? {control:{terminate:true as const}} : {})};
+      },
+    }));
+    registry.install(defineExtension({
+      name:"qq-companion",
+      tools,
+      hooks:[
+        hook(GenerationTask,{
+          onYield:()=>({kind:"continue",continue:"Your ordinary assistant text was NOT sent to QQ. Use send_message({content}) to deliver it; do not repeat already delivered messages. Continue using tools if needed, then call finish_turn({}) to end this turn. If no reply is needed, call finish_turn now."}),
+          afterResponse:async(message,api)=>{
+            for (const [index,call] of message.content.entries()) {
+              if (call.type === "toolCall" && !definitions.some(definition=>definition.function.name === call.name)) {
+                await host.auditRejectedCall(call,`${api.taskId}:${index}`);
+              }
+            }
+          },
+        }),
+        hook(ToolTask,{
+          beforeTool:(_call,api)=>{
+            host.assertActive();
+            const record = storage.sql.exec<{record:string}>("SELECT record FROM tasks WHERE id=?",api.taskId).toArray()[0];
+            const task = JSON.parse(record!.record) as {input:{assistant:number}};
+            const entry = storage.sql.exec<{record:string}>("SELECT record FROM entries WHERE id=?",task.input.assistant).toArray()[0];
+            const assistant = JSON.parse(entry!.record) as {model?:Array<{content:Array<{type:string;name?:string}>}>};
+            const calls = assistant.model?.[0]?.content.filter(part=>part.type === "toolCall") ?? [];
+            if (calls.length > 1 && calls.some(call=>call.name === "send_message" || call.name === "finish_turn")) return {block:"send_message and finish_turn must each be the only tool in their response"};
+            return undefined;
+          },
+          afterTool:async(call,result,api)=>{
+            if (result.isError) await host.auditRejectedCall(call,String(api.taskId));
+            return undefined;
+          },
+        }),
+      ],
+    }));
     host.sqlite = await SqliteStorage.open(new DurableSqliteDatabase(storage));
-    host.harness = await Harness.open(host.sqlite,{models,registry},BACKGROUND_CONTEXT);
+    host.harness = await Harness.open(host.sqlite,{
+      models,
+      registry,
+      identity:{attribution:null},
+      settings:{
+        toolExecution:"sequential",
+        retry:{enabled:false,maxRetries:0,baseDelayMs:0},
+        compaction:{enabled:false,reserveTokens:0,keepRecentTokens:0,backgroundTokens:0},
+      },
+    },BACKGROUND_CONTEXT);
     return host;
   }
 
@@ -96,7 +119,7 @@ export class PiRuntime {
   }
 
   private rounds():number {
-    return this.storage.sql.exec<{n:number}>("SELECT COUNT(*) AS n FROM tasks WHERE conversation_id=? AND kind=?",this.conversationId!,JSON.stringify("pi.generation")).toArray()[0]!.n;
+    return this.storage.sql.exec<{n:number}>("SELECT COUNT(*) AS n FROM tasks WHERE conversation_id=? AND kind=?",this.conversationId!,"pi.generation").toArray()[0]!.n;
   }
 
   private async auditRejectedCall(call:{name:string;arguments:unknown},taskId:string):Promise<void> {
@@ -129,10 +152,7 @@ export class PiRuntime {
         this.conversationId=await this.harness.commit(async tx=>{
           const record=await tx.createConversation({ownership:{kind:"ownerless"}});
           await tx.doc(AttemptLink,key,record.id);
-          const config=await tx.doc(ConversationConfig,record.id);
-          config.model={provider:"mikan",modelId:attempt.model};config.activeTools=definitions.map(tool=>tool.function.name);
-          config.toolExecution="sequential";config.retry={enabled:false,maxRetries:0,baseDelayMs:0};
-          config.compaction={enabled:false,reserveTokens:0,keepRecentTokens:0,backgroundTokens:0};
+          await configure(tx,record.id,{model:{provider:"mikan",modelId:attempt.model}});
           return record.id;
         },BACKGROUND_CONTEXT);
       }
@@ -179,7 +199,7 @@ export class PiRuntime {
     const key=`${attempt.turn_id}:${attempt.attempt}`;
     const link=await this.harness.snapshot(AttemptLink,key,BACKGROUND_CONTEXT);
     const id=link?.conversationId ?? this.storage.sql.exec<{id:number}>(`SELECT json_extract(r.content,'$.conversationId') AS id FROM documents d JOIN document_revisions r ON r.document_id=d.id
-      WHERE d.kind=? AND d.key_value=? AND r.kind='base' ORDER BY r.seq DESC LIMIT 1`,JSON.stringify("app.qq-attempt-link"),JSON.stringify(key)).toArray()[0]?.id;
+      WHERE d.kind=? AND d.key_value=? AND r.kind='base' ORDER BY r.seq DESC LIMIT 1`,"app.qq-attempt-link",key).toArray()[0]?.id;
     if (link) {
       const conversation=await this.harness.conversation(link.conversationId as ConversationId,BACKGROUND_CONTEXT);
       if (conversation) await conversation.abort(BACKGROUND_CONTEXT);

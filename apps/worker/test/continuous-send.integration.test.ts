@@ -100,7 +100,7 @@ it("resumes after a confirmed send without replaying it or renewing the logical 
     expect(sends).toBe(2); expect(requests).toBe(4);
     expect(state.storage.sql.exec("SELECT sequence,status FROM qq_deliveries ORDER BY sequence").toArray())
       .toEqual([{ sequence: 1, status: "sent" }, { sequence: 2, status: "sent" }]);
-    expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE kind=?", JSON.stringify("pi.generation")).toArray()).toEqual([{ n: 3 }]);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE kind=?", "pi.generation").toArray()).toEqual([{ n: 3 }]);
     await recovered.close();
   });
 });

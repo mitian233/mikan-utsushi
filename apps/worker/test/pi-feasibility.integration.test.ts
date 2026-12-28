@@ -1,7 +1,7 @@
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ConversationConfig, Harness, createRegistry } from "@earendil-works/pi-durable";
+import { Harness, createRegistry, defineExtension } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { createPiModels, OpenAICompatibleClient } from "@mikan-utsushi/model-provider";
 import { DurableSqliteDatabase } from "../src/agents/pi-storage";
@@ -27,22 +27,32 @@ it("runs a real Pi Harness tool task in Workers and reacquires its durable submi
     });
     const models = createPiModels({ model: "fixture-model", client });
     const registry = createRegistry();
-    registry.tools.add({ name: "finish", description: "Complete", parameters: {
-      type: "object", properties: { value: { type: "number" } }, required: ["value"],
-    }, replay: "safe", execute: async (args) => {
-      calls += 1;
-      expect(args).toEqual({ value: 7 });
-      return { content: [{ type: "text", text: "finished" }], control: { terminate: true } };
-    } });
+    registry.install(defineExtension({
+      name: "fixture",
+      tools: [{
+        name: "finish", description: "Complete", parameters: {
+          type: "object", properties: { value: { type: "number" } }, required: ["value"],
+        }, replay: "safe", execute: async (args) => {
+          calls += 1;
+          expect(args).toEqual({ value: 7 });
+          return { output: [{ type: "text", text: "finished" }], control: { terminate: true } };
+        },
+      }],
+    }));
     const storage = await SqliteStorage.open(new DurableSqliteDatabase(state.storage));
-    const harness = await Harness.open(storage, { models, registry }, context);
-    const conversation = await harness.createConversation({ ownership: { kind: "ownerless" }, init: async (tx, id) => {
-      const config = await tx.doc(ConversationConfig, id);
-      config.model = { provider: "mikan", modelId: "fixture-model" };
-      config.activeTools = ["finish"];
-      config.retry = { enabled: false, maxRetries: 0, baseDelayMs: 0 };
-      config.compaction = { enabled: false, reserveTokens: 0, keepRecentTokens: 0, backgroundTokens: 0 };
-    } }, context);
+    const harness = await Harness.open(storage, {
+      models,
+      registry,
+      identity: { attribution: null },
+      settings: {
+        retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 },
+        compaction: { enabled: false, reserveTokens: 0, keepRecentTokens: 0, backgroundTokens: 0 },
+      },
+    }, context);
+    const conversation = await harness.createConversation({
+      ownership: { kind: "ownerless" },
+      agent: { model: { provider: "mikan", modelId: "fixture-model" } },
+    }, context);
     const submission = await conversation.submit({ type: "input", requestId: "stable-fixture-request", content: "finish the task" }, context);
     const result = await submission.wait(context);
     await conversation.waitForIdle(context);

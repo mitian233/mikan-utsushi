@@ -1,64 +1,15 @@
-import type { SqliteDatabase, SqliteStatement, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 
-/** Pi 0.99.2 executes each storage commit synchronously inside one DO transaction. */
-export class DurableSqliteDatabase implements SqliteDatabase {
-  private closed = false;
-  constructor(private readonly storage: DurableObjectStorage) {}
+export { DurableObjectSqliteDatabase as DurableSqliteDatabase };
 
-  private assertOpen(): void {
-    if (this.closed) throw new Error("Pi SQLite handle is closed");
-  }
-
-  exec(sql: string): void {
-    this.assertOpen();
-    this.storage.sql.exec(sql).toArray();
-  }
-
-  prepare(sql: string): SqliteStatement {
-    this.assertOpen();
-    const query = (params: SqliteValue[]) => {
-      this.assertOpen();
-      const bindings = params.map((value) => {
-        if (typeof value === "bigint") {
-          const number = Number(value);
-          if (!Number.isSafeInteger(number)) throw new RangeError("SQLite integer exceeds safe precision");
-          return number;
-        }
-        if (value instanceof Uint8Array) return new Uint8Array(value).buffer;
-        return value;
-      });
-      return this.storage.sql.exec(sql, ...bindings).toArray();
-    };
-    return {
-      run: (...params) => { query(params); },
-      get: <T extends object>(...params: SqliteValue[]) => query(params)[0] as T | undefined,
-      all: <T extends object>(...params: SqliteValue[]) => query(params) as T[],
-    };
-  }
-
-  transaction<T>(callback: () => T): T {
-    this.assertOpen();
-    return this.storage.transactionSync(() => {
-      const value = callback();
-      if (value instanceof Promise) throw new TypeError("Pi 0.99.2 SQLite transactions must be synchronous");
-      return value;
-    });
-  }
-
-  close(): void {
-    // Closing an SDK handle never closes or deletes the platform-owned database.
-    this.closed = true;
-  }
-}
-
-/** Fixed Pi 0.99.2 schema. Caller must close the Harness before deleting its records. */
+/** Fixed Pi 1.11.0 (schema v3) cleanup. Caller must close the Harness before deleting its records. */
 export function cleanupExecution(storage:DurableObjectStorage,turnId:number,attempt:number,conversationId?:number):void {
   storage.transactionSync(() => {
     const sql=storage.sql;
     const terminal=sql.exec<{status:string}>("SELECT status FROM qq_turns WHERE id=?",turnId).toArray()[0];
     if (!terminal || !["completed","failed"].includes(terminal.status)) throw new Error("Cannot clean a live QQ turn");
-    if (sql.exec<{version:number}>("SELECT version FROM durable_schema WHERE singleton=1").toArray()[0]?.version !== 1) throw new Error("Unsupported Pi cleanup schema");
-    const linkKey=JSON.stringify(`${turnId}:${attempt}`),linkKind=JSON.stringify("app.qq-attempt-link");
+    if (sql.exec<{version:number}>("SELECT version FROM durable_schema WHERE singleton=1").toArray()[0]?.version !== 3) throw new Error("Unsupported Pi cleanup schema");
+    const linkKey=`${turnId}:${attempt}`,linkKind="app.qq-attempt-link";
     if (sql.exec("SELECT id FROM documents WHERE kind=? AND key_value=? AND retired_at IS NULL",linkKind,linkKey).toArray().length) throw new Error("Attempt link is still live");
     if (conversationId !== undefined) {
       if (sql.exec("SELECT id FROM tasks WHERE conversation_id=? AND status <> 'terminal' LIMIT 1",conversationId).toArray().length

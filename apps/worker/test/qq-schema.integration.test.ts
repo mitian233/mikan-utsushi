@@ -1,6 +1,7 @@
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
 import { SCHEMA_STATEMENTS, initializeSchema } from "../src/agents/schema";
+import type { SqliteExecutor } from "@earendil-works/pi-durable/storage/sqlite";
 import { DurableSqliteDatabase } from "../src/agents/pi-storage";
 
 afterEach(async () => { await reset(); });
@@ -59,16 +60,20 @@ it("rolls back a portable SQLite transaction and invalidates handles without del
   const stub = ns.get(ns.idFromName("qq:group:adapter-contract"));
   await runInDurableObject(stub, async (_instance, state) => {
     const db = new DurableSqliteDatabase(state.storage);
-    db.exec("CREATE TABLE adapter_fixture (id INTEGER PRIMARY KEY,value TEXT)");
-    const insert = db.prepare("INSERT INTO adapter_fixture VALUES (?,?)");
+    await db.exec("CREATE TABLE adapter_fixture (id INTEGER PRIMARY KEY,value TEXT)");
     const failure = new Error("controlled rollback");
-    expect(() => db.transaction(() => { insert.run(1,"rolled back"); throw failure; })).toThrow(failure);
-    expect(db.prepare("SELECT * FROM adapter_fixture").all()).toEqual([]);
-    db.transaction(() => insert.run(2,"durable"));
-    db.close();
-    expect(() => insert.run(3,"late write")).toThrow("closed");
+    let transaction!: SqliteExecutor;
+    await expect(db.transaction(async (handle) => {
+      transaction = handle;
+      await handle.run("INSERT INTO adapter_fixture VALUES (?,?)",1,"rolled back");
+      throw failure;
+    })).rejects.toBe(failure);
+    expect(await db.all("SELECT * FROM adapter_fixture")).toEqual([]);
+    await expect(transaction.run("INSERT INTO adapter_fixture VALUES (?,?)",3,"late write")).rejects.toThrow("no longer active");
+    await db.transaction(async (handle) => { await handle.run("INSERT INTO adapter_fixture VALUES (?,?)",2,"durable"); });
+    await db.close();
     const reopened = new DurableSqliteDatabase(state.storage);
-    expect(reopened.prepare("SELECT * FROM adapter_fixture").all()).toEqual([{id:2,value:"durable"}]);
-    reopened.close();
+    expect(await reopened.all("SELECT * FROM adapter_fixture")).toEqual([{id:2,value:"durable"}]);
+    await reopened.close();
   });
 });

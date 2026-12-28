@@ -59,11 +59,11 @@ it("reopens an interrupted HTTP request at the same generation and request ID",a
   }},runtime:new MemoryToolRuntime(state.storage.sql,{transactionSync:fn=>state.storage.transactionSync(fn)})};
   const first=await PiRuntime.open(state.storage,options),running=first.runAttempt(attempt);
   await started;
-  const before=state.storage.sql.exec('SELECT id FROM tasks WHERE kind=?',JSON.stringify('pi.generation')).toArray();
+  const before=state.storage.sql.exec('SELECT id FROM tasks WHERE kind=?','pi.generation').toArray();
   await first.close();await running;
   const recovered=await PiRuntime.open(state.storage,options);
   expect(await recovered.runAttempt(attempt)).toEqual({hasSent:false,termination:'silent'});
-  expect(state.storage.sql.exec('SELECT id FROM tasks WHERE kind=?',JSON.stringify('pi.generation')).toArray()).toEqual(before);
+  expect(state.storage.sql.exec('SELECT id FROM tasks WHERE kind=?','pi.generation').toArray()).toEqual(before);
   expect(state.storage.sql.exec('SELECT COUNT(*) AS n FROM submissions').toArray()).toEqual([{n:1}]);
   expect(state.storage.sql.exec('SELECT deadline_at FROM qq_attempts').toArray()).toEqual([{deadline_at:attempt.deadline_at}]);
   expect(requests).toBe(2);

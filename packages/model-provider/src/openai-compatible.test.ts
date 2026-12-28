@@ -68,6 +68,92 @@ describe("OpenAICompatibleClient", () => {
     }
   });
 
+  it("forwards optional sampling parameters on the direct-fetch path", async () => {
+    let request: Request | undefined;
+    const client = new OpenAICompatibleClient({
+      url: "https://gateway.example/custom/chat",
+      apiKey: "secret",
+      model: "compatible-model",
+      temperature: 0,
+      topP: 0.9,
+      frequencyPenalty: -0.5,
+      presencePenalty: 0.25,
+      fetchFn: async (input, init) => {
+        request = new Request(input, init);
+        return completionResponse(assistantResponse());
+      },
+    });
+
+    await client.complete({ messages, tools }, new AbortController().signal);
+    expect(await request?.json()).toEqual({
+      model: "compatible-model",
+      messages,
+      tools,
+      temperature: 0,
+      top_p: 0.9,
+      frequency_penalty: -0.5,
+      presence_penalty: 0.25,
+    });
+  });
+
+  it("forwards only explicitly defined sampling parameters and leaves the default body unchanged", async () => {
+    let explicitBody: unknown;
+    const explicitClient = new OpenAICompatibleClient({
+      url: "https://gateway.example/custom/chat",
+      apiKey: "secret",
+      model: "compatible-model",
+      temperature: 0.7,
+      fetchFn: async (input, init) => {
+        explicitBody = await new Request(input, init).json();
+        return completionResponse(assistantResponse());
+      },
+    });
+    await explicitClient.complete({ messages, tools }, new AbortController().signal);
+    expect(explicitBody).toEqual({
+      model: "compatible-model",
+      messages,
+      tools,
+      temperature: 0.7,
+    });
+
+    let defaultBody: unknown;
+    const defaultClient = new OpenAICompatibleClient({
+      url: "https://gateway.example/custom/chat",
+      apiKey: "secret",
+      model: "compatible-model",
+      fetchFn: async (input, init) => {
+        defaultBody = await new Request(input, init).json();
+        return completionResponse(assistantResponse());
+      },
+    });
+    await defaultClient.complete({ messages, tools }, new AbortController().signal);
+    expect(defaultBody).toEqual({ model: "compatible-model", messages, tools });
+  });
+
+  it("forwards optional sampling parameters on the standard SDK path", async () => {
+    let request: Request | undefined;
+    const client = new OpenAICompatibleClient({
+      url: "https://gateway.example/v1/chat/completions",
+      apiKey: "secret",
+      model: "compatible-model",
+      topP: 0.8,
+      presencePenalty: 1,
+      fetchFn: async (input, init) => {
+        request = new Request(input, init);
+        return completionResponse(assistantResponse());
+      },
+    });
+
+    await client.complete({ messages, tools }, new AbortController().signal);
+    expect(await request?.json()).toEqual({
+      model: "compatible-model",
+      messages,
+      tools,
+      top_p: 0.8,
+      presence_penalty: 1,
+    });
+  });
+
   it("sends the exact configured URL, auth, body, and maps assistant content and usage", async () => {
     let request: Request | undefined;
     const fetchFn = async (input: RequestInfo | URL, init?: RequestInit) => {

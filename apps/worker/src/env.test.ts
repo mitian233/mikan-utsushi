@@ -84,4 +84,42 @@ describe("parseRuntimeConfig", () => {
   it("rejects retention below the context limit", () => {
     expect(() => parseRuntimeConfig(validEnv({ MESSAGE_RETENTION_LIMIT: "20" }))).toThrow();
   });
+
+  it("leaves optional sampling settings undefined by default", () => {
+    const config = parseRuntimeConfig(validEnv());
+    expect(config.temperature).toBeUndefined();
+    expect(config.topP).toBeUndefined();
+    expect(config.frequencyPenalty).toBeUndefined();
+    expect(config.presencePenalty).toBeUndefined();
+  });
+
+  it("parses valid optional sampling settings", () => {
+    const config = parseRuntimeConfig(
+      validEnv({
+        LLM_TEMPERATURE: "0.7",
+        LLM_TOP_P: "1",
+        LLM_FREQUENCY_PENALTY: "-2",
+        LLM_PRESENCE_PENALTY: "2",
+      }),
+    );
+    expect(config.temperature).toBe(0.7);
+    expect(config.topP).toBe(1);
+    expect(config.frequencyPenalty).toBe(-2);
+    expect(config.presencePenalty).toBe(2);
+  });
+
+  it.each([["0", 0], ["2", 2]])("accepts the temperature boundary %s", (value, expected) => {
+    expect(parseRuntimeConfig(validEnv({ LLM_TEMPERATURE: value })).temperature).toBe(expected);
+  });
+
+  it.each([
+    ["LLM_TEMPERATURE", ["-0.1", "2.1", "", "   ", "NaN", "Infinity", "-Infinity", "abc", "0.5abc", "0x1"]],
+    ["LLM_TOP_P", ["0", "-0.1", "1.1", "", "   ", "NaN", "Infinity", "-Infinity", "abc", "0.5abc", "0x1"]],
+    ["LLM_FREQUENCY_PENALTY", ["-2.1", "2.1", "", "   ", "NaN", "Infinity", "-Infinity", "abc", "0.5abc", "0x1"]],
+    ["LLM_PRESENCE_PENALTY", ["-2.1", "2.1", "", "   ", "NaN", "Infinity", "-Infinity", "abc", "0.5abc", "0x1"]],
+  ])("rejects malformed or out-of-range %s", (key, values) => {
+    for (const value of values) {
+      expect(() => parseRuntimeConfig(validEnv({ [key]: value }))).toThrow(key);
+    }
+  });
 });

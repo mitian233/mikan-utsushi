@@ -18,9 +18,10 @@ it('injects only recent visible history and binds member Memory to the immutable
   await agent.receiveMessage({...fixtureMessage('first'),userId:'actual-member-openid'});
   await agent.receiveMessage({...fixtureMessage('second'),userId:'another-member'});
   await agent.flushPending();await agent.runTurn({turnId:'2'});
-  expect(inputs[0]).toContainEqual({role:'user',content:'visible-2'});
-  expect(inputs[0]).not.toContainEqual({role:'user',content:'visible-1'});
-  expect(inputs[0]).toContainEqual({role:'user',content:'first'});expect(inputs[0]).toContainEqual({role:'user',content:'second'});
+  const userContents=inputs[0]!.filter(message=>message.role === 'user').map(message=>typeof message.content === 'string' ? message.content : JSON.stringify(message.content));
+  expect(userContents.some(content=>content.includes('：visible-2'))).toBe(true);
+  expect(userContents.some(content=>content.includes('：visible-1'))).toBe(false);
+  expect(userContents.some(content=>content.includes('：first'))).toBe(true);expect(userContents.some(content=>content.includes('：second'))).toBe(true);
   expect(sql.exec('SELECT scope_kind,owner_id,content FROM qq_memories').toArray()).toEqual([{scope_kind:'user',owner_id:'actual-member-openid',content:'remember speaker'}]);
  });
 });

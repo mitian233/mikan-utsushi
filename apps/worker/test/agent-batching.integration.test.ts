@@ -68,7 +68,7 @@ it('serializes duplicate callbacks and forms a later immutable FIFO batch during
 it('uses persisted 5/30/120-second retries without changing batch membership and advances the next queued turn',async()=>{
  await withAgent(async(agent,state)=>{
   let calls=0;
-  agent.createModelClient=()=>({complete:async input=>{calls++;if(input.messages.some(message=>message.role === 'user' && message.content === 'successor'))return fixtureCompletion([fixtureCall('finish_turn',{} )]);throw new Error('controlled provider failure');}});
+  agent.createModelClient=()=>({complete:async input=>{calls++;if(input.messages.some(message=>message.role === 'user' && typeof message.content === 'string' && message.content.includes('：successor')))return fixtureCompletion([fixtureCall('finish_turn',{} )]);throw new Error('controlled provider failure');}});
   await agent.receiveMessage(fixtureMessage('failing'));await agent.flushPending();
   await agent.receiveMessage(fixtureMessage('successor'));await agent.flushPending();
   for(let attempt=1;attempt<=4;attempt++){

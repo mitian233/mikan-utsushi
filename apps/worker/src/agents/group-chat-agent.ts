@@ -4,6 +4,7 @@ import { OpenAICompatibleClient, type PiCompletionClient } from "@mikan-utsushi/
 import { QQBotClient } from "@mikan-utsushi/qqbot";
 import { Agent, type FiberRecoveryContext, type Schedule } from "agents";
 import { parseRuntimeConfig, type Env, type RuntimeConfig } from "../env";
+import { DEFAULT_CHARACTER_CARD } from "../prompts";
 import { buildInitialModelMessages, type ContextMessage } from "./context";
 import { initializeSchema } from "./schema";
 import { PiRuntime } from "./pi-runtime";
@@ -17,6 +18,7 @@ interface MessageRow extends Record<string,string|number|null> {
   id:number; direction:"inbound"|"outbound"; status:ContextMessage["status"];
   text:string|null; images_json:string; user_id:string|null; username:string|null;
   platform_message_id:string|null; reply_required:number; reply_to_message_id:string|null; quote_reference_id:string|null;
+  platform_timestamp:number|null;
 }
 interface TurnRow extends Record<string,string|number|null> {
   id:number; status:string; attempt_count:number; retry_at:number|null;
@@ -181,12 +183,27 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       const sql=this.ctx.storage.sql,now=Date.now();
       const rows=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE turn_id=? AND direction='inbound' ORDER BY batch_position",turn.id).toArray();
       const history=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE status='visible' ORDER BY created_at DESC,id DESC LIMIT ?",config.contextMessageLimit).toArray().reverse();
-      const snapshot=buildInitialModelMessages({runtimeConfig:config,turnMessages:rows.map(toContextMessage),recentVisibleMessages:history.map(toContextMessage)});
+      const speakerId = rows[0]?.user_id ?? null;
+      const latestMemories = (scope: "group" | "user", ownerId: string) =>
+        sql.exec<{scope: "group" | "user"; content: string}>(
+          "SELECT scope_kind AS scope, content FROM qq_memories WHERE scope_kind=? AND owner_id=? ORDER BY updated_at DESC, id DESC LIMIT 3",
+          scope, ownerId,
+        ).toArray();
+      const preloadedMemories = latestMemories("group", "");
+      if (speakerId !== null) preloadedMemories.push(...latestMemories("user", speakerId));
+      const snapshot = buildInitialModelMessages({
+        runtimeConfig: config,
+        chatKind: this.agentIdentity().chatKind,
+        characterCard: DEFAULT_CHARACTER_CARD,
+        preloadedMemories,
+        turnMessages: rows.map(toContextMessage),
+        recentVisibleMessages: history.map(toContextMessage),
+      });
       const reply=rows.find(row=>row.reply_required === 1) ?? (this.agentIdentity().chatKind === "c2c" ? rows[0] : undefined),attempt=turn.attempt_count+1;
       sql.exec("UPDATE qq_turns SET status='active',attempt_count=?,retry_at=NULL,error_code=NULL WHERE id=?",attempt,turn.id);
       sql.exec(`INSERT INTO qq_attempts(turn_id,attempt,request_id,started_at,deadline_at,model,max_rounds,vision_enabled,context_limit,speaker_id,reply_to_message_id,quote_reference_id,input_snapshot_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,turn.id,attempt,`qq-turn:${turn.id}:attempt:${attempt}`,now,now+120000,config.model,config.modelMaxRounds,config.visionEnabled?1:0,config.contextMessageLimit,
-        rows[0]?.user_id ?? null,reply?.platform_message_id ?? null,reply?.quote_reference_id ?? null,JSON.stringify(snapshot));
+        speakerId,reply?.platform_message_id ?? null,reply?.quote_reference_id ?? null,JSON.stringify(snapshot));
     });
   }
 
@@ -241,7 +258,8 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
 
   protected getRuntimeConfig():RuntimeConfig {return parseRuntimeConfig(this.env);}
   protected createModelClient(config:RuntimeConfig):PiCompletionClient {
-    return new OpenAICompatibleClient({url:config.llmUrl,apiKey:config.llmApiKey,model:config.model});
+    return new OpenAICompatibleClient({url:config.llmUrl,apiKey:config.llmApiKey,model:config.model,
+      temperature:config.temperature,topP:config.topP,frequencyPenalty:config.frequencyPenalty,presencePenalty:config.presencePenalty});
   }
   protected createToolRuntime(config?:RuntimeConfig):ToolRuntime {
     if (config && !this.qqClient) this.qqClient=new QQBotClient({appId:config.qqAppId,appSecret:config.qqAppSecret,apiBase:config.qqApiBase,tokenUrl:config.qqTokenUrl});
@@ -265,5 +283,6 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
 
 function toContextMessage(row:MessageRow):ContextMessage {
   const images=(JSON.parse(row.images_json) as unknown[]).filter((value):value is {url:string}=>typeof value === "object" && value !== null && "url" in value && typeof value.url === "string");
-  return {id:String(row.id),direction:row.direction,status:row.status,text:row.text,images,userId:row.user_id,username:row.username};
+  return {id:String(row.id),direction:row.direction,status:row.status,text:row.text,images,userId:row.user_id,username:row.username,
+    replyRequired:row.reply_required === 1,timestamp:row.platform_timestamp};
 }

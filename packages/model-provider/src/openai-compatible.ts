@@ -205,12 +205,36 @@ function validateCompletion(value: unknown): ChatCompletionResult {
   };
 }
 
-function requestBody(input: { messages: ModelMessage[]; tools: ModelToolDefinition[] }, model: string) {
-  return {
+interface SamplingOptions {
+  temperature?: number;
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+}
+
+function requestBody(
+  input: { messages: ModelMessage[]; tools: ModelToolDefinition[] },
+  model: string,
+  sampling: SamplingOptions,
+) {
+  const body: {
+    model: string;
+    messages: ModelMessage[];
+    tools: ModelToolDefinition[];
+    temperature?: number;
+    top_p?: number;
+    frequency_penalty?: number;
+    presence_penalty?: number;
+  } = {
     model,
     messages: input.messages,
     tools: input.tools,
   };
+  if (sampling.temperature !== undefined) body.temperature = sampling.temperature;
+  if (sampling.topP !== undefined) body.top_p = sampling.topP;
+  if (sampling.frequencyPenalty !== undefined) body.frequency_penalty = sampling.frequencyPenalty;
+  if (sampling.presencePenalty !== undefined) body.presence_penalty = sampling.presencePenalty;
+  return body;
 }
 
 export class OpenAICompatibleClient {
@@ -218,13 +242,29 @@ export class OpenAICompatibleClient {
   private readonly apiKey: string;
   private readonly model: string;
   private readonly fetchFn: FetchFn;
+  private readonly sampling: SamplingOptions;
   private readonly sdk: OpenAI | undefined;
 
-  constructor(options: { url: string; apiKey: string; model: string; fetchFn?: FetchFn }) {
+  constructor(options: {
+    url: string;
+    apiKey: string;
+    model: string;
+    fetchFn?: FetchFn;
+    temperature?: number;
+    topP?: number;
+    frequencyPenalty?: number;
+    presencePenalty?: number;
+  }) {
     this.url = options.url;
     this.apiKey = options.apiKey;
     this.model = options.model;
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
+    this.sampling = {
+      temperature: options.temperature,
+      topP: options.topP,
+      frequencyPenalty: options.frequencyPenalty,
+      presencePenalty: options.presencePenalty,
+    };
 
     const baseURL = sdkBaseUrl(options.url);
     this.sdk = baseURL
@@ -244,7 +284,7 @@ export class OpenAICompatibleClient {
     if (this.sdk) {
       try {
         const response = await this.sdk.chat.completions.create(
-          requestBody(input, this.model) as Parameters<OpenAI["chat"]["completions"]["create"]>[0],
+          requestBody(input, this.model, this.sampling) as Parameters<OpenAI["chat"]["completions"]["create"]>[0],
           { signal },
         );
         return validateCompletion(response);
@@ -266,7 +306,7 @@ export class OpenAICompatibleClient {
           authorization: `Bearer ${this.apiKey}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify(requestBody(input, this.model)),
+        body: JSON.stringify(requestBody(input, this.model, this.sampling)),
         signal,
       });
     } catch (error) {

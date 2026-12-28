@@ -141,13 +141,16 @@ export const SEND_MESSAGE_TOOL_DEFINITION: ModelToolDefinition = {
   type: "function",
   function: {
     name: "send_message",
-    description: "Send one plain-text QQ message, then continue working. At most three messages per turn. Do not repeat delivered text. Call finish_turn when done.",
+    description: "发送一条纯文本 QQ 消息，发送后可以继续工作。每轮最多三条，不要重复已发送内容。全部完成后调用 finish_turn。",
     parameters: {
       type: "object",
       additionalProperties: false,
       required: ["content"],
       properties: {
-        content: { type: "string", minLength: 1, maxLength: 200 },
+        content: {
+          type: "string", minLength: 1, maxLength: 200,
+          description: "要发给对方的最终台词。用角色本人的自然口语直接说出；消化工具结果后再转述，不要照搬报告、清单或客服腔。",
+        },
       },
     },
   },
@@ -157,7 +160,7 @@ export const FINISH_TURN_TOOL_DEFINITION: ModelToolDefinition = {
   type: "function",
   function: {
     name: "finish_turn",
-    description: "End the current turn. Call after all replies and work, or immediately when no reply is needed. This tool sends no message and must be the only tool in its response.",
+    description: "结束当前回合。完成全部回复和工作后调用；不需要回应时直接调用。此工具不发送消息，且必须是响应里唯一的工具。",
     parameters: { type: "object", additionalProperties: false, properties: {} },
   },
 };

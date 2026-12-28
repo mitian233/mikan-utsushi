@@ -187,6 +187,25 @@ DELETE FROM qq_turn_debug;
 
 Cloudflare 控制台可回滚到上一个部署版本。注意 Durable Object SQLite 状态不会随代码回滚，历史消息、Memory、turn 与 delivery 记录保留。
 
+## 10. 清空全部聊天数据并重建数据库
+
+发布新人格提示词时，如果不想让旧聊天记录和 Memory 继续被带进新上下文，可以清空全部 Durable Object 数据并重建空库：
+
+```bash
+pnpm db:purge            # 交互确认后执行
+pnpm db:purge --yes      # 跳过确认
+pnpm db:purge --dry-run  # 只打印将要新增的迁移和执行步骤
+```
+
+脚本做的事：先在 `wrangler.jsonc` 里追加一条 `deleted_classes` 迁移并临时去掉 `GROUP_CHAT_AGENT` 绑定部署一次（该 Durable Object 类下的所有群、所有私聊的聊天记录、Memory、队列和进行中的任务一起删除），再追加一条 `new_sqlite_classes` 迁移把同名类重建回来并部署一次（对象从空库开始）。迁移 tag 按现有 `vN` 自动递增（当前已用到 `v3`，下次执行会生成 `v4`/`v5`），第二次部署会把新迁移写回 `wrangler.jsonc`，需要一并提交。
+
+注意：
+
+- 部署会发布当前工作区代码，包括还没提交的提示词改动。
+- 两次部署之间有几秒 `GROUP_CHAT_AGENT` 绑定不存在，期间到达的 QQ 回调会报错，QQ 平台会重发消息。
+- 数据删除不可恢复，所有群和私聊一起清空。
+- 本地开发数据在 `apps/worker/.wrangler/state`，直接删掉该目录即可。
+
 ## 安全提醒
 
 - 不要提交 `.dev.vars`、任何 Secret 或真实凭据。

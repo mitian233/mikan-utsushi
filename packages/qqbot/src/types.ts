@@ -11,6 +11,7 @@ export interface QQMessageTarget {
   targetId: string;
   replyTo?: string;
   quoteTo?: string;
+  sequence?: number;
 }
 
 export type QQSendResult =

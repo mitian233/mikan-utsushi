@@ -8,7 +8,7 @@ Cloudflare Workers + Agents + Pi Durable QQ 群聊/C2C 聊天伙伴运行时。�
 - 使用固定两秒批处理、Agent 内 FIFO 轮次和 5/30/120 秒失败重试。
 - 每个 `qq:group:{group_openid}` 或 `qq:c2c:{user_openid}` Agent 使用独立 SQLite 状态。
 - Pi Harness 持久保存模型 generation、工具 task 和 submission；通过项目 adapter 调用 OpenAI-compatible Chat Completions。
-- 只有独立的 `send_message(action=send|silent)` 正常终止尝试；普通 assistant 文本继续执行，混合终止响应整轮拒绝。
+- `send_message({content})` 发送后继续执行，用独立的 `finish_turn({})` 结束回合；每轮最多三个发送名额，逐条持久化序号与收据。普通 assistant 文本不发送并触发纠正；发送/结束与其他工具混合的响应整轮拒绝。
 - 支持 vision 图片输入、隔离 Memory、Exa `search_web` 和受限 direct-fetch `read_web`。
 - 可见聊天按配置数量清理；`qq_events` 去重墓碑、Memory、业务结果、发送屏障和 `qq_tool_audit` 脱敏审计保留。业务终态后清除私有 Pi 执行正文与输入快照。
 - 旧库升级保留现存聊天、Memory、事件去重与发送屏障；未执行批次和业务重试继续处理，无 Pi 检查点的旧 running 任务标记为 `legacy_interrupted`，不自动重放副作用。

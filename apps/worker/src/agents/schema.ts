@@ -179,11 +179,64 @@ CREATE TABLE IF NOT EXISTS qq_turn_debug (
 CREATE INDEX IF NOT EXISTS qq_debug_by_turn ON qq_turn_debug (turn_id, id);
 `];
 
+function migrateContinuousDeliverySchema(storage: DurableObjectStorage): void {
+  const sql = storage.sql;
+  const version = sql.exec<{schema_version:number}>("SELECT schema_version FROM qq_identity WHERE singleton=1").toArray()[0]?.schema_version;
+  if (version !== undefined && version !== 1 && version !== 2) throw new Error("Unsupported QQ schema version");
+  sql.exec(`CREATE TABLE IF NOT EXISTS qq_turn_finishes (
+    turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
+    termination TEXT NOT NULL CHECK (termination IN ('sent','silent')),
+    created_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS qq_finish_immutable_update BEFORE UPDATE ON qq_turn_finishes
+  BEGIN SELECT RAISE(ABORT, 'finished turn cannot be changed'); END;
+  CREATE TRIGGER IF NOT EXISTS qq_finish_immutable_delete BEFORE DELETE ON qq_turn_finishes
+  BEGIN SELECT RAISE(ABORT, 'finished turn cannot be reopened'); END;`);
+  if (sql.exec<{name:string}>("PRAGMA table_info(qq_deliveries)").toArray().some(column => column.name === "sequence")) {
+    if (version === 1) {
+      sql.exec(`INSERT OR IGNORE INTO qq_turn_finishes SELECT turn_id,CASE WHEN status='silent' THEN 'silent' ELSE 'sent' END,updated_at
+        FROM qq_deliveries WHERE status IN ('planned','sent','outcome_unknown','silent')`);
+      sql.exec("UPDATE qq_identity SET schema_version=2 WHERE singleton=1");
+    }
+    return;
+  }
+
+  // V1 used one immutable delivery per turn. Keep its final decision closed on upgrade.
+  sql.exec(`INSERT INTO qq_turn_finishes SELECT turn_id,CASE WHEN status='silent' THEN 'silent' ELSE 'sent' END,updated_at
+    FROM qq_deliveries WHERE status IN ('planned','sent','outcome_unknown','silent');`);
+  const messageSequence = sql.exec<{seq:number}>("SELECT seq FROM sqlite_sequence WHERE name='qq_messages'").toArray()[0]?.seq ?? 0;
+  const schema = SCHEMA_STATEMENTS[0]!;
+  const deliveryDDL = schema.slice(schema.indexOf("CREATE TABLE IF NOT EXISTS qq_deliveries ("), schema.indexOf("CREATE TRIGGER IF NOT EXISTS qq_delivery_terminal_update"))
+    .replace("qq_deliveries (", "qq_deliveries_v2 (")
+    .replace("turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),", "turn_id INTEGER NOT NULL REFERENCES qq_turns(id),\n  sequence INTEGER NOT NULL DEFAULT 1 CHECK (sequence BETWEEN 1 AND 3),")
+    .replace("  CHECK ((action = 'silent')", "  PRIMARY KEY (turn_id, sequence),\n  UNIQUE (turn_id, tool_task_id),\n  CHECK ((action = 'silent')");
+  const messageDDL = schema.slice(schema.indexOf("CREATE TABLE IF NOT EXISTS qq_messages ("), schema.indexOf("CREATE INDEX IF NOT EXISTS qq_pending_messages"))
+    .replace("qq_messages (", "qq_messages_v2 (")
+    .replace("delivery_turn_id INTEGER UNIQUE REFERENCES qq_deliveries(turn_id),", "delivery_turn_id INTEGER,\n  delivery_sequence INTEGER NOT NULL DEFAULT 1,")
+    .replace("  UNIQUE (turn_id, batch_position)", "  UNIQUE (turn_id, batch_position),\n  UNIQUE (delivery_turn_id, delivery_sequence),\n  FOREIGN KEY (delivery_turn_id, delivery_sequence) REFERENCES qq_deliveries_v2(turn_id, sequence)");
+  sql.exec(deliveryDDL);
+  sql.exec(`INSERT INTO qq_deliveries_v2 (turn_id,action,status,tool_task_id,payload_hash,content,reply_to_message_id,quote_reference_id,platform_message_id,send_attempts,error_code,created_at,updated_at)
+    SELECT turn_id,action,status,tool_task_id,payload_hash,content,reply_to_message_id,quote_reference_id,platform_message_id,send_attempts,error_code,created_at,updated_at FROM qq_deliveries`);
+  // Abandoned plans cannot be retried; completion was recorded above.
+  sql.exec("UPDATE qq_deliveries_v2 SET status='outcome_unknown',content=NULL,error_code='planned_recovery' WHERE status='planned'");
+  sql.exec(messageDDL);
+  sql.exec(`INSERT INTO qq_messages_v2 (id,direction,event_id,delivery_turn_id,platform_message_id,turn_id,batch_position,status,user_id,username,text,images_json,reply_required,reply_to_message_id,quote_reference_id,platform_timestamp,created_at)
+    SELECT id,direction,event_id,delivery_turn_id,platform_message_id,turn_id,batch_position,status,user_id,username,text,images_json,reply_required,reply_to_message_id,quote_reference_id,platform_timestamp,created_at FROM qq_messages`);
+  sql.exec(`DROP TABLE qq_messages; DROP TABLE qq_deliveries;
+    ALTER TABLE qq_deliveries_v2 RENAME TO qq_deliveries;
+    ALTER TABLE qq_messages_v2 RENAME TO qq_messages;`);
+  for (const statement of SCHEMA_STATEMENTS) sql.exec(statement);
+  sql.exec("INSERT INTO sqlite_sequence(name,seq) SELECT 'qq_messages',? WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='qq_messages')",messageSequence);
+  sql.exec("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='qq_messages'",messageSequence);
+  sql.exec("UPDATE qq_identity SET schema_version=2 WHERE singleton=1");
+}
+
 export function initializeSchema(storage: DurableObjectStorage, identity?: ConversationIdentity): void {
   storage.transactionSync(() => {
     for (const statement of SCHEMA_STATEMENTS) storage.sql.exec(statement).toArray();
     migrateLegacyDatabase(storage,identity);
+    migrateContinuousDeliverySchema(storage);
     const version = storage.sql.exec<{schema_version:number}>("SELECT schema_version FROM qq_identity WHERE singleton = 1").toArray()[0]?.schema_version;
-    if (version !== undefined && version !== 1) throw new Error("Unsupported QQ schema version");
+    if (version !== undefined && version !== 2) throw new Error("Unsupported QQ schema version");
   });
 }

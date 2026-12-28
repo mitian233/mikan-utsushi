@@ -12,7 +12,7 @@ it('injects only recent visible history and binds member Memory to the immutable
  await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')),async(instance,state)=>{
   const agent=instance as TestAgent,sql=state.storage.sql,inputs:ModelMessage[][]=[];
   agent.schedule=async()=>({id:'controlled'} as never);agent.getRuntimeConfig=()=>({...fixtureConfig,contextMessageLimit:1});
-  agent.createModelClient=()=>({complete:async input=>{inputs.push(structuredClone(input.messages));return inputs.length === 1 ? fixtureCompletion([fixtureCall('memory_write',{scope:'user',content:'remember speaker'})]) : fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);}});
+  agent.createModelClient=()=>({complete:async input=>{inputs.push(structuredClone(input.messages));return inputs.length === 1 ? fixtureCompletion([fixtureCall('memory_write',{scope:'user',content:'remember speaker'})]) : fixtureCompletion([fixtureCall('finish_turn',{} )]);}});
   sql.exec("INSERT INTO qq_turns(id,status,termination,created_at,settled_at) VALUES(1,'completed','silent',0,0)");
   for(let index=1;index<=2;index++){sql.exec('INSERT INTO qq_events VALUES(?,?)',`history-${index}`,index);sql.exec("INSERT INTO qq_messages(direction,event_id,turn_id,batch_position,status,text,created_at) VALUES('inbound',?,1,?,'visible',?,?)",`history-${index}`,index,`visible-${index}`,index);}
   await agent.receiveMessage({...fixtureMessage('first'),userId:'actual-member-openid'});
@@ -29,7 +29,7 @@ it('denies an unknown capability, continues the run, and preserves a redacted fa
  await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')),async(instance,state)=>{
   const agent=instance as TestAgent;let calls=0;
   agent.schedule=async()=>({id:'controlled'} as never);agent.getRuntimeConfig=()=>fixtureConfig;
-  agent.createModelClient=()=>({complete:async()=>{calls++;return calls === 1 ? fixtureCompletion([fixtureCall('unregistered-PRIVATE-NAME',{content:'PRIVATE-ARGUMENT'})]) : fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);}});
+  agent.createModelClient=()=>({complete:async()=>{calls++;return calls === 1 ? fixtureCompletion([fixtureCall('unregistered-PRIVATE-NAME',{content:'PRIVATE-ARGUMENT'})]) : fixtureCompletion([fixtureCall('finish_turn',{} )]);}});
   await agent.receiveMessage(fixtureMessage('test'));await agent.flushPending();await agent.runTurn({turnId:'1'});
   expect(calls).toBe(2);
   const audits=state.storage.sql.exec('SELECT name,status,arguments_meta_json,result_meta_json FROM qq_tool_audit ORDER BY name').toArray();

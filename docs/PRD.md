@@ -17,7 +17,7 @@
 - 每个群聊或私聊拥有独立的 Agent、SQLite、历史记录和 Memory。
 - 通过用户指定的 OpenAI-compatible Chat Completions 接口调用模型。
 - Pi Harness 持久保存模型与工具执行位置，并经项目 adapter 调用 Function Calling。
-- 每个业务 turn 只有一个终止动作：`send_message(action=send)` 发送一条文本，或 `send_message(action=silent)` 静默结束。
+- 每个业务 turn 可用 `send_message({content})` 连续发送，发送后继续模型循环；用 `finish_turn({})` 显式结束，未发送即结束表示静默。每轮最多分配三个发送名额，每条不超过 200 字。
 - 通过开关控制是否把 QQ 图片 URL 交给多模态模型。
 - 提供显式 Memory 搜索、写入、更新和删除工具。
 - 使用 Exa 执行网页搜索。
@@ -41,7 +41,7 @@ Agent 唯一标识：
 
 QQ 侧决定哪些事件会触发 Webhook。云端接受全部合法回调，对受支持消息执行持久化、合并和处理，不增加 @、关键词、概率或冷却等产品级前置规则。
 
-模型拥有是否发送消息的决定权。只有 `send_message` 能产生 QQ 输出；普通 assistant 文本触发继续执行，不能代替显式终止。包含终止调用的响应只能有这一个工具；混合响应中的所有工具均被拒绝。
+模型拥有是否发送消息的决定权。只有 `send_message` 能产生 QQ 输出；普通 assistant 文本不会发送，会收到要求使用发送或结束工具的纠正提示，且消耗原有轮数预算。`send_message` 成功后可继续调用工具或补充消息，完成后调用 `finish_turn`。发送和结束调用每次必须各自独占一个响应；混合响应中的所有工具均被拒绝。
 
 历史上下文只包含聊天参与者实际可见的收发消息。旧工具结果、重试、错误和未发送文本不进入后续上下文。`qq_tool_audit` 保留有界脱敏摘要；Pi 私有执行数据仅在尝试执行及恢复期间保留。
 
@@ -113,10 +113,10 @@ apps/worker/src/prompts/system-prompt.md
 - 同一 Agent 的轮次按 FIFO 处理，执行期间的新消息进入后续不可变批次。
 - 每次尝试的绝对期限为 120 秒，`MODEL_MAX_ROUNDS` 默认 6。恢复原 generation 不增加逻辑轮数，也不延长期限。
 - 首次发送前失败时，最多在 5、30、120 秒后重试三次。
-- QQ 明确拒绝发送时可以重试；结果不确定时不自动重发。
+- QQ 明确拒绝发送时，重放同一工具任务返回原失败结果；新的发送任务占用新的名额和序号。结果不确定时关闭回合，不自动重发或继续补发。
 - 一旦已成功发送，后续失败不得重放该消息。
 - Memory 写操作与持久收据在同一事务提交；恢复重放返回原结果，不重复变更。
-- 重启时未确认的 planned 发送收敛为 outcome_unknown；sent、unknown、silent 屏障均按业务 turn 保留。
+- 逐条持久化发送收据及 `msg_seq`；恢复已确认发送后继续原检查点。重启时未确认的 planned 发送收敛为 outcome_unknown 并关闭回合；显式结束记录按业务 turn 保留。模型在发送后失败或耗尽预算时不重新生成整轮。
 - 业务 turn 终态且 Pi 无在途引用后清除执行正文；事件去重墓碑、Memory、发送屏障和默认审计保留。
 - `CONTEXT_MESSAGE_LIMIT` 默认 30，采用滑动窗口自动注入最新可见消息；`MESSAGE_RETENTION_LIMIT` 默认 5000。超出上下文窗口的历史消息仍保留在 SQLite，Agent 可通过 `conversation_search` 按关键词、时间范围和条数主动检索；Memory 不受聊天清理影响。
 
@@ -137,7 +137,7 @@ apps/worker/src/prompts/system-prompt.md
 1. 群聊和私聊 Webhook 均能形成正确、隔离的 Agent 会话。
 2. 无效签名被拒绝，重复事件不会造成重复处理或回复。
 3. 固定两秒窗口、运行期间不可变批次和 FIFO 串行行为通过 Workers 验证。
-4. 模型能执行 Memory、搜索、网页读取，并通过独立 send/silent 调用正常终止。
+4. 模型能执行 Memory、搜索、网页读取，发送后继续执行，并通过独立 `finish_turn` 调用正常终止。
 5. 图片开关能准确控制模型请求中的 `image_url`。
 6. Memory 的群级和成员级范围不能互相泄漏。
 7. 网页读取的 URL、重定向、超时、大小和类型限制通过测试。

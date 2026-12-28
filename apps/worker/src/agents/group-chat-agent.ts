@@ -1,3 +1,4 @@
+import { hasDispatched, recordTurnFinish, recoverPlannedDeliveries, turnCompletion } from "./delivery-state";
 import type { ChatMessage } from "@mikan-utsushi/contracts";
 import { OpenAICompatibleClient, type PiCompletionClient } from "@mikan-utsushi/model-provider";
 import { QQBotClient } from "@mikan-utsushi/qqbot";
@@ -59,7 +60,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       const sql=this.ctx.storage.sql;
       const existing=sql.exec<{chat_kind:string;chat_id:string}>("SELECT chat_kind,chat_id FROM qq_identity WHERE singleton=1").toArray()[0];
       if (existing && (existing.chat_kind !== identity.chatKind || existing.chat_id !== identity.chatId)) throw new Error("Conversation identity mismatch");
-      sql.exec("INSERT OR IGNORE INTO qq_identity VALUES(1,1,?,?,?)",identity.chatKind,identity.chatId,Date.now());
+      sql.exec("INSERT OR IGNORE INTO qq_identity VALUES(1,2,?,?,?)",identity.chatKind,identity.chatId,Date.now());
       const event=sql.exec("INSERT OR IGNORE INTO qq_events(event_id,received_at) VALUES(?,?)",message.eventId,Date.now());
       if (!event.rowsWritten) return true;
       sql.exec(`INSERT INTO qq_messages(direction,event_id,platform_message_id,status,user_id,username,text,images_json,reply_required,reply_to_message_id,quote_reference_id,platform_timestamp,created_at)
@@ -149,9 +150,10 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         if (turn?.status === "retry_wait" && turn.retry_at! > Date.now()) break;
         if (!turn) turn=sql.exec<TurnRow>("SELECT id,status,attempt_count,retry_at FROM qq_turns WHERE status='queued' ORDER BY id LIMIT 1").toArray()[0];
         if (!turn) break;
-        const terminal=sql.exec<{status:string}>("SELECT status FROM qq_deliveries WHERE turn_id=?",turn.id).toArray()[0];
-        if (terminal && ["sent","outcome_unknown","silent"].includes(terminal.status)) {
-          this.settleTurn(turn,{hasSent:terminal.status !== "silent",termination:terminal.status === "silent" ? "silent" : "sent"});
+        this.ctx.storage.transactionSync(() => recoverPlannedDeliveries(sql,turn.id));
+        const completed=turnCompletion(sql,turn.id);
+        if (completed) {
+          this.settleTurn(turn,completed);
           continue;
         }
         if (turn.status !== "active") {
@@ -180,7 +182,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       const rows=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE turn_id=? AND direction='inbound' ORDER BY batch_position",turn.id).toArray();
       const history=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE status='visible' ORDER BY created_at DESC,id DESC LIMIT ?",config.contextMessageLimit).toArray().reverse();
       const snapshot=buildInitialModelMessages({runtimeConfig:config,turnMessages:rows.map(toContextMessage),recentVisibleMessages:history.map(toContextMessage)});
-      const reply=rows.find(row=>row.reply_required === 1),attempt=turn.attempt_count+1;
+      const reply=rows.find(row=>row.reply_required === 1) ?? (this.agentIdentity().chatKind === "c2c" ? rows[0] : undefined),attempt=turn.attempt_count+1;
       sql.exec("UPDATE qq_turns SET status='active',attempt_count=?,retry_at=NULL,error_code=NULL WHERE id=?",attempt,turn.id);
       sql.exec(`INSERT INTO qq_attempts(turn_id,attempt,request_id,started_at,deadline_at,model,max_rounds,vision_enabled,context_limit,speaker_id,reply_to_message_id,quote_reference_id,input_snapshot_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,turn.id,attempt,`qq-turn:${turn.id}:attempt:${attempt}`,now,now+120000,config.model,config.modelMaxRounds,config.visionEnabled?1:0,config.contextMessageLimit,
@@ -190,8 +192,11 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
 
   private settleTurn(turn:TurnRow,outcome:TurnExecutionResult,configurationFailure=false):void {
     const sql=this.ctx.storage.sql,now=Date.now();
-    const delivery=sql.exec<{status:string}>("SELECT status FROM qq_deliveries WHERE turn_id=?",turn.id).toArray()[0];
-    const termination=delivery && ["sent","outcome_unknown","silent"].includes(delivery.status) ? delivery.status === "silent" ? "silent" : "sent" : outcome.termination;
+    if (!outcome.termination && outcome.error && hasDispatched(sql,turn.id)) this.ctx.storage.transactionSync(() => {
+      recoverPlannedDeliveries(sql,turn.id);
+      recordTurnFinish(sql,turn.id);
+    });
+    const termination=turnCompletion(sql,turn.id)?.termination ?? outcome.termination;
     const message=outcome.error instanceof Error ? outcome.error.message : "runtime_failed";
     const errorCode=["deadline","max_rounds","model_failed","runtime_failed","configuration"].includes(message) ? message : "runtime_failed";
     const delay=!termination && !configurationFailure ? retryDelaySeconds(turn.attempt_count) : null;

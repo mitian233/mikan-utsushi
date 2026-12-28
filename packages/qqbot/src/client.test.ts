@@ -99,6 +99,14 @@ describe("QQBotClient", () => {
     ]);
   });
 
+  it.each(["group", "c2c"] as const)("assigns distinct reply sequences for %s messages", async scope => {
+    const { client, requests } = clientWith([tokenResponse(), Response.json({ id: "one" }), Response.json({ id: "two" })]);
+    await client.sendText({ scope, targetId: "target", replyTo: "trigger", ...{ sequence: 1 } }, "one");
+    await client.sendText({ scope, targetId: "target", replyTo: "trigger", ...{ sequence: 2 } }, "two");
+    expect(requests.slice(1).map(request => JSON.parse(String(request.init?.body))))
+      .toEqual([expect.objectContaining({ msg_id: "trigger", msg_seq: 1 }), expect.objectContaining({ msg_id: "trigger", msg_seq: 2 })]);
+  });
+
   it("normalizes explicit HTTP failure", async () => {
     const { client } = clientWith([tokenResponse(), new Response(null, { status: 429 })]);
     await expect(client.sendText({ scope: "group", targetId: "group-1" }, "hello"))

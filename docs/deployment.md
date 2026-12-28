@@ -83,6 +83,8 @@ pnpm exec wrangler deploy
 4. 检查 `qq_identity`、`qq_legacy_turn_ids`、聊天与 Memory、发送屏障和队列推进。旧 running 且没有终止证据的批次会以 `legacy_interrupted` 失败；它不会自动重跑。旧 planned 迁为 unknown，可能缺一条回复，但不会自动补发。
 5. 升级不可通过单独回滚 Worker 代码撤销：成功后旧业务表已移除，旧代码会重新建空表。回滚必须配套恢复各 DO 升级前的数据库/备份，并处理恢复点之后已发生的 QQ 发送与新事件；数据库恢复不能撤销外部消息，不能无条件重放。
 
+连续发言版本把应用 schema 升为 2：`qq_deliveries` 改为逐条记录，新增 `sequence` 和 `qq_turn_finishes`，旧版已发送、未知、在途及静默回合保持关闭。部署不需要新增 Cloudflare 类迁移或重设凭据。此升级同样不能只回滚旧代码，必须与相容的数据库版本一起恢复。
+
 UUID 与整数 turn ID 可用 `SELECT legacy_id,turn_id FROM qq_legacy_turn_ids` 查询对应关系。历史原始调试记录在 `qq_legacy_turn_debug`（`attempt`、`payload_json`），当前新尝试的 debug 仍在 `qq_turn_debug`；两者均不进入普通日志或模型上下文。
 
 Cloudflare 的[类迁移](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)与应用 SQL 表升级是不同层次；[SQLite storage/PITR 文档](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)说明原子事务与恢复能力。本项目没有执行生产备份、部署或恢复操作。
@@ -113,12 +115,12 @@ curl -s https://<你的 worker 域名>/health
 然后在测试群/私聊中：
 
 1. @机器人 发送一条文本，确认收到回复；
-2. 连续快速发送两条，确认合并为一次回复（2 秒窗口）；
+2. 连续快速发送两条，确认合并为一个处理回合（2 秒窗口）；模型可在这一回合内发送最多三条回复；
 3. 确认日志中没有 `invalid signature` 或 `agent unavailable`。
 
 ## 7. 排查问题
 
-机器人静默时，最常见的原因是**模型没有调用 `send_message`**。普通 assistant 文本不会发到 QQ，只有 `send_message` 才有外部效果。
+机器人静默时，检查模型是否调用了 `send_message`，或直接调用 `finish_turn`。普通 assistant 文本不会发到 QQ，会触发纠正并继续生成，直到显式结束或达到轮数/超时预算。`send_message({content})` 成功后会继续模型循环；`finish_turn({})` 才正常结束，发送结果未知时运行时也会提前关闭。每轮最多三个发送名额；重复执行同一工具任务不会重发。
 
 打开调试落表后，每个 turn 的模型往返都会写进该 Agent 的 `turn_debug` 表，可在 Durable Object 的 SQLite 控制台直接查询：
 

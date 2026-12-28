@@ -12,7 +12,7 @@ async function withAgent(callback:(agent:TestAgent,state:DurableObjectState)=>Pr
  await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')),async(instance,state)=>{
   const agent=instance as TestAgent;
   agent.getRuntimeConfig=()=>fixtureConfig;
-  agent.createModelClient=()=>({complete:async()=>fixtureCompletion([fixtureCall('send_message',{action:'silent'})])});
+  agent.createModelClient=()=>({complete:async()=>fixtureCompletion([fixtureCall('finish_turn',{} )])});
   await callback(agent,state);
  });
 }
@@ -53,7 +53,7 @@ it('serializes duplicate callbacks and forms a later immutable FIFO batch during
   let release!:()=>void,began!:()=>void;
   const gate=new Promise<void>(resolve=>{release=resolve;}),started=new Promise<void>(resolve=>{began=resolve;});
   const inputs:string[]=[];
-  agent.createModelClient=()=>({complete:async input=>{inputs.push(JSON.stringify(input.messages));if(inputs.length === 1){began();await gate;}return fixtureCompletion([fixtureCall('send_message',{action:'silent'},String(inputs.length))]);}});
+  agent.createModelClient=()=>({complete:async input=>{inputs.push(JSON.stringify(input.messages));if(inputs.length === 1){began();await gate;}return fixtureCompletion([fixtureCall('finish_turn',{} ,String(inputs.length))]);}});
   await agent.receiveMessage(fixtureMessage('first'));await agent.flushPending();
   const running=agent.runTurn({turnId:'1'});await started;
   const duplicate=agent.runTurn({turnId:'1'});
@@ -68,7 +68,7 @@ it('serializes duplicate callbacks and forms a later immutable FIFO batch during
 it('uses persisted 5/30/120-second retries without changing batch membership and advances the next queued turn',async()=>{
  await withAgent(async(agent,state)=>{
   let calls=0;
-  agent.createModelClient=()=>({complete:async input=>{calls++;if(input.messages.some(message=>message.role === 'user' && message.content === 'successor'))return fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);throw new Error('controlled provider failure');}});
+  agent.createModelClient=()=>({complete:async input=>{calls++;if(input.messages.some(message=>message.role === 'user' && message.content === 'successor'))return fixtureCompletion([fixtureCall('finish_turn',{} )]);throw new Error('controlled provider failure');}});
   await agent.receiveMessage(fixtureMessage('failing'));await agent.flushPending();
   await agent.receiveMessage(fixtureMessage('successor'));await agent.flushPending();
   for(let attempt=1;attempt<=4;attempt++){
@@ -87,6 +87,7 @@ it('converges a committed delivery without generating another answer',async()=>{
  await withAgent(async(agent,state)=>{
   const {attempt}=seedAttempt(state.storage);let calls=0;
   state.storage.sql.exec("INSERT INTO qq_deliveries(turn_id,action,status,tool_task_id,payload_hash,send_attempts,created_at,updated_at) VALUES(1,'send','sent',100,'hash',1,?,?)",Date.now(),Date.now());
+  state.storage.sql.exec("INSERT INTO qq_turn_finishes VALUES(1,'sent',?)",Date.now());
   agent.createModelClient=()=>({complete:async()=>{calls++;return fixtureCompletion();}});
   await agent.runTurn({turnId:'1'});
   expect(calls).toBe(0);

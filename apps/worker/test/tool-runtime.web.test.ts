@@ -32,7 +32,7 @@ it('reads a real restricted-fetch response as untrusted data and rejects a priva
   expect(blocked).toHaveProperty('error');expect(requests).toBe(1);
  });
 });
-it.each([{action:'later',content:'reply'},{content:'missing action'},{action:'send',content:''}])('rejects an invalid terminal decision before QQ I/O: %j',async args=>{
+it.each([{action:'later',content:'reply'},{},{content:''},{content:'x'.repeat(201)},{content:'reply',reply_to_message_id:'forged'}])('rejects invalid send arguments before QQ I/O: %j',async args=>{
  const ns=env.GROUP_CHAT_AGENT as DurableObjectNamespace;
  await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')),async(_instance,state)=>{
   const {context}=seedAttempt(state.storage);let requests=0;

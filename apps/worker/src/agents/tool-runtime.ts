@@ -1,7 +1,8 @@
+import { MAX_MESSAGES_PER_TURN, recordTurnFinish, recoverPlannedDeliveries, turnCompletion } from "./delivery-state";
 import { QQBotClient, type QQSendResult } from "@mikan-utsushi/qqbot";
 import type { ModelToolCall, ModelToolDefinition } from "@mikan-utsushi/model-provider";
 import { ExaSearchClient } from "@mikan-utsushi/web-tools";
-import { readWeb, type ReadWebResult } from "@mikan-utsushi/web-tools";
+import { readWeb } from "@mikan-utsushi/web-tools";
 import type { ToolExecutionContext, ToolExecutionResult, ToolRuntime } from "./runtime-types";
 
 export type MemoryScope = "group" | "user";
@@ -25,6 +26,16 @@ type ConversationRow = {
   created_at: number;
 };
 
+type ConversationRecord = {
+  id: string;
+  direction: "inbound" | "outbound";
+  userId: string | null;
+  username: string | null;
+  text: string;
+  timestamp: number | null;
+  createdAt: number;
+};
+
 type MemoryRecord = {
   id: string;
   scope: string;
@@ -32,12 +43,13 @@ type MemoryRecord = {
   updatedAt: number;
 };
 
-export type SendMessageResult = QQSendResult | { outcome: "silent" };
-export type TerminalSendMessageResult = Exclude<SendMessageResult, { outcome: "failed" }>;
+export type SendMessageResult = QQSendResult | { error: string; next: "finish_turn" };
 
 type DeliveryRow = {
   turn_id: number;
+  sequence: number;
   status: "planned" | "sent" | "failed" | "outcome_unknown" | "silent";
+  payload_hash: string | null;
   platform_message_id: string | null;
   error_code: string | null;
 };
@@ -129,16 +141,24 @@ export const SEND_MESSAGE_TOOL_DEFINITION: ModelToolDefinition = {
   type: "function",
   function: {
     name: "send_message",
-    description: "Send a plain-text message to the current QQ conversation.",
+    description: "Send one plain-text QQ message, then continue working. At most three messages per turn. Do not repeat delivered text. Call finish_turn when done.",
     parameters: {
       type: "object",
       additionalProperties: false,
-      required: ["action"],
+      required: ["content"],
       properties: {
-        action: { type: "string", enum: ["send", "silent"] },
-        content: { type: "string" },
+        content: { type: "string", minLength: 1, maxLength: 200 },
       },
     },
+  },
+};
+
+export const FINISH_TURN_TOOL_DEFINITION: ModelToolDefinition = {
+  type: "function",
+  function: {
+    name: "finish_turn",
+    description: "End the current turn. Call after all replies and work, or immediately when no reply is needed. This tool sends no message and must be the only tool in its response.",
+    parameters: { type: "object", additionalProperties: false, properties: {} },
   },
 };
 
@@ -224,20 +244,13 @@ function optionalScope(args: Record<string, unknown>): MemoryScope {
   return value;
 }
 
-function isTerminalSendMessageResult(value: unknown): value is TerminalSendMessageResult {
-  return typeof value === "object" && value !== null &&
-    ((value as { outcome?: unknown }).outcome === "sent" ||
-      (value as { outcome?: unknown }).outcome === "unknown" ||
-      (value as { outcome?: unknown }).outcome === "silent");
-}
-
 const MAX_AUDIT_FIELD_LENGTH = 1_000;
 const CONVERSATION_SEARCH_DEFAULT_LIMIT = 30;
 const CONVERSATION_SEARCH_MAX_LIMIT = 30;
 
 const AUDIT_TOOL_NAMES: Record<string,true> = {
   memory_search:true, memory_write:true, memory_update:true, memory_delete:true,
-  conversation_search:true, search_web:true, read_web:true, send_message:true,
+  conversation_search:true, search_web:true, read_web:true, send_message:true, finish_turn:true,
 };
 
 type AuditShape = Record<string, unknown>;
@@ -263,7 +276,8 @@ const AUDIT_ARGUMENT_KEYS: Record<string, readonly string[]> = {
   conversation_search: ["query", "before", "after", "limit"],
   search_web: ["query"],
   read_web: ["url"],
-  send_message: ["action", "content"],
+  send_message: ["content"],
+  finish_turn: [],
 };
 
 function argumentShape(name: string, args: AuditShape): AuditShape {
@@ -408,8 +422,16 @@ export class MemoryToolRuntime implements ToolRuntime {
   async execute(call: ModelToolCall, context: ToolExecutionContext): Promise<ToolExecutionResult> {
     try {
       this.assertActive(context);
+      const completed = turnCompletion(this.sql,context.turnId);
+      if (completed) return {content:JSON.stringify({outcome:"finished"}),terminal:true,termination:completed.termination};
       const args = parseArguments(call);
       const name = call.function.name;
+      if (name === "finish_turn") {
+        if (Object.keys(args).length) throw new Error("finish_turn takes no arguments");
+        if (this.sending.has(context.turnId)) throw new Error("QQ delivery is already in flight");
+        const finished = this.transaction(() => recordTurnFinish(this.sql,context.turnId));
+        return {content:JSON.stringify({outcome:"finished"}),terminal:true,termination:finished.termination};
+      }
       let result: unknown;
       if (name === "memory_write" || name === "memory_update" || name === "memory_delete") {
         const hash = await hashAuditIdentifier(JSON.stringify({name,args,speakerId:context.speakerId ?? null}));
@@ -437,67 +459,57 @@ export class MemoryToolRuntime implements ToolRuntime {
         result = await this.exaClient.search(requiredString(args,"query"),context.signal);
       } else if (name === "read_web") result = await this.readWebFn(requiredString(args,"url"),{signal:context.signal});
       else result = {error:"Unknown tool"};
-      const terminal = name === "send_message" && isTerminalSendMessageResult(result) ? result : undefined;
-      return {content:JSON.stringify(result),
-        terminal:terminal !== undefined,termination:terminal ? terminal.outcome === "silent" ? "silent" : "sent" : undefined};
+      const finished = turnCompletion(this.sql,context.turnId);
+      return {content:JSON.stringify(result),terminal:finished !== undefined,termination:finished?.termination};
     } catch (error) {
       return {content:JSON.stringify({error:error instanceof Error ? error.message : "Tool operation failed"})};
     }
   }
 
-  private delivery(context: ToolExecutionContext): DeliveryRow | undefined {
-    return this.sql.exec<DeliveryRow>("SELECT turn_id,status,platform_message_id,error_code FROM qq_deliveries WHERE turn_id=?",context.turnId).toArray()[0];
-  }
-
   private async sendMessage(args: Record<string,unknown>, context: ToolExecutionContext): Promise<SendMessageResult> {
-    const action = requiredString(args,"action");
-    if (action !== "send" && action !== "silent") throw new Error("action must be send or silent");
-    const existing = this.delivery(context);
-    if (existing?.status === "sent") return {outcome:"sent",...(existing.platform_message_id ? {messageId:existing.platform_message_id} : {})};
-    if (existing?.status === "silent") return {outcome:"silent"};
-    if (existing?.status === "outcome_unknown") return {outcome:"unknown",reason:existing.error_code === "timeout" ? "timeout" : "transport"};
-    if (existing?.status === "planned") {
-      if (this.sending.has(context.turnId)) throw new Error("QQ delivery is already in flight");
-      this.transaction(() => this.sql.exec("UPDATE qq_deliveries SET status='outcome_unknown',error_code='planned_recovery',content=NULL,updated_at=? WHERE turn_id=? AND status='planned'",Date.now(),context.turnId));
-      return {outcome:"unknown",reason:"transport"};
-    }
-    if (action === "silent") {
-      this.transaction(() => {
-        this.assertActive(context);
-        this.sql.exec(`INSERT INTO qq_deliveries(turn_id,action,status,tool_task_id,created_at,updated_at) VALUES(?,'silent','silent',?,?,?)
-          ON CONFLICT(turn_id) DO UPDATE SET action='silent',status='silent',tool_task_id=excluded.tool_task_id,content=NULL,send_attempts=0,error_code=NULL,updated_at=excluded.updated_at`,context.turnId,context.toolTaskId,Date.now(),Date.now());
-      });
-      return {outcome:"silent"};
-    }
-    if (!this.qqClient) throw new Error("send_message is unavailable");
     const content = requiredString(args,"content");
+    if (Array.from(content).length > 200) throw new Error("content must not exceed 200 characters");
+    if (Object.keys(args).some(key => key !== "content")) throw new Error("send_message accepts only content");
     const payloadHash = await hashAuditIdentifier(JSON.stringify({content,replyTo:context.requiredReplyToMessageId ?? null,quoteTo:context.requiredQuoteReferenceId ?? null}));
+    this.assertActive(context);
+    if (this.sending.has(context.turnId)) throw new Error("QQ delivery is already in flight");
+    this.transaction(() => recoverPlannedDeliveries(this.sql,context.turnId));
+    if (turnCompletion(this.sql,context.turnId)) return {outcome:"unknown",reason:"transport"};
+    const existing = this.sql.exec<DeliveryRow>("SELECT * FROM qq_deliveries WHERE turn_id=? AND tool_task_id=?",context.turnId,context.toolTaskId).toArray()[0];
+    if (existing) {
+      if (existing.payload_hash !== payloadHash) throw new Error("Inconsistent delivery receipt");
+      if (existing.status === "sent") return {outcome:"sent",...(existing.platform_message_id ? {messageId:existing.platform_message_id} : {})};
+      return {outcome:"failed",status:Number(existing.error_code?.replace("status:","") ?? 0)};
+    }
+    const sequence = this.sql.exec<{n:number}>("SELECT COALESCE(MAX(sequence),0)+1 AS n FROM qq_deliveries WHERE turn_id=?",context.turnId).toArray()[0]!.n;
+    if (sequence > MAX_MESSAGES_PER_TURN) return {error:"message_limit",next:"finish_turn"};
+    if (!this.qqClient) throw new Error("send_message is unavailable");
     this.transaction(() => {
       this.assertActive(context);
-      const current = this.delivery(context);
-      if (current && current.status !== "failed") throw new Error("QQ delivery barrier already exists");
-      this.sql.exec(`INSERT INTO qq_deliveries(turn_id,action,status,tool_task_id,payload_hash,content,reply_to_message_id,quote_reference_id,send_attempts,created_at,updated_at)
-        VALUES(?,'send','planned',?,?,?,?,?,1,?,?) ON CONFLICT(turn_id) DO UPDATE SET action='send',status='planned',tool_task_id=excluded.tool_task_id,
-        payload_hash=excluded.payload_hash,content=excluded.content,reply_to_message_id=excluded.reply_to_message_id,quote_reference_id=excluded.quote_reference_id,
-        send_attempts=qq_deliveries.send_attempts+1,error_code=NULL,updated_at=excluded.updated_at`,context.turnId,context.toolTaskId,payloadHash,content,
+      if (turnCompletion(this.sql,context.turnId)) throw new Error("Turn is already finished");
+      this.sql.exec(`INSERT INTO qq_deliveries(turn_id,sequence,action,status,tool_task_id,payload_hash,content,reply_to_message_id,quote_reference_id,send_attempts,created_at,updated_at)
+        VALUES(?,?,'send','planned',?,?,?,?,?,1,?,?)`,context.turnId,sequence,context.toolTaskId,payloadHash,content,
         context.requiredReplyToMessageId ?? null,context.requiredQuoteReferenceId ?? null,Date.now(),Date.now());
       this.sending.add(context.turnId);
     });
     try {
       let result: QQSendResult;
-      try { result = await this.qqClient.sendText({scope:context.chatKind!,targetId:context.chatId!,
+      try { result = await this.qqClient.sendText({scope:context.chatKind!,targetId:context.chatId!,sequence,
         ...(context.requiredReplyToMessageId ? {replyTo:context.requiredReplyToMessageId} : {}),
         ...(context.requiredQuoteReferenceId ? {quoteTo:context.requiredQuoteReferenceId} : {})},content,context.signal); }
       catch { result = {outcome:"unknown",reason:context.signal.aborted ? "timeout" : "transport"}; }
       this.transaction(() => {
         const now = Date.now();
         if (result.outcome === "sent") {
-          this.sql.exec("UPDATE qq_deliveries SET status='sent',platform_message_id=?,content=NULL,error_code=NULL,updated_at=? WHERE turn_id=? AND status='planned'",result.messageId ?? null,now,context.turnId);
-          this.sql.exec(`INSERT OR IGNORE INTO qq_messages(direction,delivery_turn_id,platform_message_id,turn_id,status,text,reply_to_message_id,quote_reference_id,created_at)
-            VALUES('outbound',?,?,?,'visible',?,?,?,?)`,context.turnId,result.messageId ?? `delivery:${context.turnId}`,context.turnId,content,
+          this.sql.exec("UPDATE qq_deliveries SET status='sent',platform_message_id=?,content=NULL,updated_at=? WHERE turn_id=? AND sequence=?",result.messageId ?? null,now,context.turnId,sequence);
+          this.sql.exec(`INSERT OR IGNORE INTO qq_messages(direction,delivery_turn_id,delivery_sequence,platform_message_id,turn_id,status,text,reply_to_message_id,quote_reference_id,created_at)
+            VALUES('outbound',?,?,?,?,'visible',?,?,?,?)`,context.turnId,sequence,result.messageId ?? `delivery:${context.turnId}:${sequence}`,context.turnId,content,
             context.requiredReplyToMessageId ?? null,context.requiredQuoteReferenceId ?? null,now);
-        } else this.sql.exec("UPDATE qq_deliveries SET status=?,content=NULL,error_code=?,updated_at=? WHERE turn_id=? AND status='planned'",
-          result.outcome === "unknown" ? "outcome_unknown" : "failed",result.outcome === "unknown" ? result.reason : `status:${result.status}`,now,context.turnId);
+        } else {
+          this.sql.exec("UPDATE qq_deliveries SET status=?,content=NULL,error_code=?,updated_at=? WHERE turn_id=? AND sequence=?",
+            result.outcome === "unknown" ? "outcome_unknown" : "failed",result.outcome === "unknown" ? result.reason : `status:${result.status}`,now,context.turnId,sequence);
+          if (result.outcome === "unknown") recordTurnFinish(this.sql,context.turnId);
+        }
       });
       return result;
     } finally { this.sending.delete(context.turnId); }
@@ -517,7 +529,7 @@ export class MemoryToolRuntime implements ToolRuntime {
       ORDER BY updated_at DESC,id DESC LIMIT 20`,scope,owner,`%${escapeLike(query ?? "")}%`).toArray().map(toMemoryRecord);
   }
 
-  private mutateMemory(name: string,args: Record<string,unknown>,context: ToolExecutionContext): unknown {
+  private mutateMemory(name: string,args: Record<string,unknown>,context: ToolExecutionContext): MemoryRecord | {deleted:true;id:string} {
     const now = Math.max(Date.now(),(this.sql.exec<{value:number|null}>("SELECT MAX(updated_at) AS value FROM qq_memories").toArray()[0]?.value ?? 0)+1);
     if (name === "memory_write") {
       const [scope,owner] = this.scope(args,context),content = requiredString(args,"content"),id = crypto.randomUUID();
@@ -534,18 +546,17 @@ export class MemoryToolRuntime implements ToolRuntime {
     return {...toMemoryRecord(row),content,updatedAt:now};
   }
 
-  private searchConversation(args: Record<string,unknown>): unknown {
+  private searchConversation(args: Record<string,unknown>): ConversationRecord[] {
     if (args.query !== undefined && typeof args.query !== "string") throw new Error("query must be a string");
     const query = (args.query as string | undefined)?.trim() ?? "";
     const before = this.optionalTimestamp(args.before,"before"), after = this.optionalTimestamp(args.after,"after");
     if (before !== undefined && after !== undefined && before <= after) throw new Error("before must be greater than after");
     const limit = args.limit ?? CONVERSATION_SEARCH_DEFAULT_LIMIT;
     if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > CONVERSATION_SEARCH_MAX_LIMIT) throw new Error("limit must be an integer between 1 and 30");
-    const where = ["status='visible'","text IS NOT NULL"],params: Array<string|number> = [];
-    if (query) { where.push("text LIKE ? ESCAPE '\\'"); params.push(`%${escapeLike(query)}%`); }
-    if (before !== undefined) { where.push("created_at < ?"); params.push(before); }
-    if (after !== undefined) { where.push("created_at > ?"); params.push(after); }
-    return this.sql.exec<ConversationRow>(`SELECT id,direction,user_id,username,text,platform_timestamp AS timestamp,created_at FROM qq_messages WHERE ${where.join(" AND ")} ORDER BY created_at DESC,id DESC LIMIT ?`,...params,limit)
+    return this.sql.exec<ConversationRow>(`SELECT id,direction,user_id,username,text,platform_timestamp AS timestamp,created_at FROM qq_messages
+      WHERE status='visible' AND text IS NOT NULL AND (?='' OR text LIKE ? ESCAPE '\\')
+        AND (? IS NULL OR created_at < ?) AND (? IS NULL OR created_at > ?)
+      ORDER BY created_at DESC,id DESC LIMIT ?`,query,`%${escapeLike(query)}%`,before ?? null,before ?? null,after ?? null,after ?? null,limit)
       .toArray().reverse().map(row=>({id:String(row.id),direction:row.direction,userId:row.user_id,username:row.username,text:row.text,timestamp:row.timestamp,createdAt:row.created_at}));
   }
 

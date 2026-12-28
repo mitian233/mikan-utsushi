@@ -20,10 +20,11 @@ GroupChatAgent (one Agent instance per group or C2C conversation)
        ├─ project Chat Completions provider adapter
        ├─ memory_* + transactional qq_effect_receipts
        ├─ Exa search_web + restricted direct read_web
-       └─ send_message(send|silent), the only normal terminal decision
-              ├─ qq_deliveries turn-level barrier before network I/O
-              ├─ sent / failed / outcome_unknown / silent
-              └─ unique visible outbound history
+       ├─ send_message(content): send one message, then continue
+       │      ├─ qq_deliveries: per-task receipts and per-turn sequence (1–3)
+       │      ├─ planned / sent / failed / outcome_unknown
+       │      └─ one visible history row per confirmed delivery
+       └─ finish_turn(): qq_turn_finishes closes the turn (sent or silent)
 ```
 
 ## Workers runtime and SDK policy
@@ -61,11 +62,13 @@ Pi Durable, Pi AI and Chord are pinned to `0.99.2`; Agents is pinned to `0.23.0`
 
 Each business attempt has an isolated Pi conversation. Conversation creation and `app.qq-attempt-link` are committed together; recovery reacquires a submission through the stable `qq-turn:{turnId}:attempt:{attempt}` request ID. Pi owns execution position. The business tables own FIFO, retry times, immutable input and terminal outcome; fibers keep execution alive and alarms reconcile persisted work. Initialization arranges recovery without waiting for a whole model run.
 
-The default budget is six logical generation tasks and a persisted 120-second deadline. Restarting a generation preserves its identity and remaining time. Provider and Pi automatic retries and compaction are disabled. Business failures retry after 5/30/120 seconds. Ordinary model text continues through `onYield`; only a single send/silent call terminates normally, and mixed terminal rounds execute no effects.
+The default budget is six logical generation tasks and a persisted 120-second deadline. Restarting a generation preserves its identity and remaining time. Provider and Pi automatic retries and compaction are disabled. Business failures retry after 5/30/120 seconds. Ordinary model text is never sent: `onYield` explicitly asks for `send_message({content})` or `finish_turn({})`. Successful sends continue generation; `finish_turn` is the normal terminal tool. Each send or finish must occupy its own tool response; a mixed response containing either executes no effects. At most three send slots are allocated per business turn, including definite failures; each message is limited to 200 Unicode code points.
 
-Memory writes and replay receipts commit together. QQ planned/sent/unknown/silent barriers are keyed by business turn, so a changed task or call ID cannot create a new send allowance. Recovery converts an abandoned plan to unknown; it never retries a successful or uncertain send.
+Memory writes and replay receipts commit together. QQ delivery receipts are keyed by `(turn_id, sequence)` and uniquely bind the durable tool task and payload hash. Replaying a task returns its original outcome, including definite failure, without another request. A new task consumes another slot. Runtime-assigned sequences are sent as `msg_seq`; reply and quote IDs remain platform-controlled. A confirmed send adds its own visible history row and does not close the turn. `qq_turn_finishes` is an immutable turn-level completion barrier. Recovery resumes the same Pi checkpoint after confirmed sends; an abandoned plan becomes unknown and closes the turn, without resending it or sending later messages. A live model failure or budget exhaustion after a send closes the turn rather than regenerating previously delivered text in a new business attempt.
 
 Legacy import runs inside the constructor's synchronous storage transaction, before lifecycle recovery or RPC. UUID turns receive integer IDs in the original FIFO order, with durable `qq_legacy_turn_ids` mappings. Message IDs and their AUTOINCREMENT watermark, existing event IDs, scoped Memory and bounded audit metadata survive. Opted-in old debug traces move to `qq_legacy_turn_debug`; legacy ledger metadata remains in `qq_legacy_deliveries`. Retained-away chat is not resurrected. Multiple historical outputs use additional settled historical turns to satisfy the new one-output-per-delivery constraint.
+
+Application schema version 2 also upgrades the previous Pi single-delivery schema atomically. It preserves outbound history and message ID tombstones, adds delivery sequences and explicit turn finishes, and closes old sent/unknown/planned/silent turns under their original semantics. Upgrading never reopens an old delivery. The version-1 database design linked below is the historical baseline; this section defines the continuous-send changes.
 
 Queued/pending work continues. Retry budgets survive; startup imports the persisted SDK retry deadline and cancels old callbacks through the public scheduler API. A missing schedule uses the old start time plus its maximum attempt duration and retry delay. Old running work has no Pi checkpoint and fails with `legacy_interrupted`, unless a terminal send/silent record already permits settlement. Sent, unknown and abandoned planned sends remain barriers. Migration creates no fictitious Pi attempts, conversations or tasks; legacy barrier task IDs are local positive surrogates derived from their migrated turn IDs. Original tables and obsolete application KV markers are removed only on successful commit; structural, identity or mixed-source errors roll back. Deployment and restore constraints are in [deployment.md](deployment.md).
 

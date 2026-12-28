@@ -30,6 +30,7 @@ export class QQBotClient {
   }
 
   async sendText(target: QQMessageTarget, content: string, signal?: AbortSignal): Promise<QQSendResult> {
+    if (target.sequence !== undefined && (!Number.isSafeInteger(target.sequence) || target.sequence < 1)) throw new Error("Invalid QQ message sequence");
     let token: string;
     try {
       token = await this.getAccessToken(signal);
@@ -48,6 +49,7 @@ export class QQBotClient {
       msg_type: 0,
     };
     if (target.replyTo) body.msg_id = target.replyTo;
+    if (target.sequence !== undefined) body.msg_seq = target.sequence;
     if (target.quoteTo) body.message_reference = { message_id: target.quoteTo };
 
     try {

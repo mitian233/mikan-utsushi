@@ -1,13 +1,14 @@
+import { hasDispatched, recordTurnFinish, recoverPlannedDeliveries, turnCompletion } from "./delivery-state";
 import { BACKGROUND_CONTEXT, awaitWithContext, withAbortSignal } from "@earendil-works/chord/context";
 import { ConversationConfig, GenerationTask, Harness, ToolTask, createRegistry, defineDocFamily, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { createPiModels, type PiCompletionClient, type ModelMessage } from "@mikan-utsushi/model-provider";
 import { DurableSqliteDatabase, cleanupExecution } from "./pi-storage";
-import { MEMORY_TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, SEND_MESSAGE_TOOL_DEFINITION, hashAuditIdentifier, sanitizeAuditToolName, summarizeToolArguments, summarizeToolResult } from "./tool-runtime";
+import { MEMORY_TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION, hashAuditIdentifier, sanitizeAuditToolName, summarizeToolArguments, summarizeToolResult } from "./tool-runtime";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
 
 const AttemptLink = defineDocFamily<{conversationId:number},number>({kind:"app.qq-attempt-link",version:1,scope:"session",family:true,initial:conversationId=>({conversationId})});
-const definitions = [...MEMORY_TOOL_DEFINITIONS,...WEB_TOOL_DEFINITIONS,SEND_MESSAGE_TOOL_DEFINITION];
+const definitions = [...MEMORY_TOOL_DEFINITIONS,...WEB_TOOL_DEFINITIONS,SEND_MESSAGE_TOOL_DEFINITION,FINISH_TURN_TOOL_DEFINITION];
 export interface PiRuntimeOptions {
   model: string;
   client: PiCompletionClient;
@@ -42,7 +43,7 @@ export class PiRuntime {
       return prepared;
     },onResponse:result=>{host.debug("model_response",result,host.rounds());}});
     registry.hooks.add(GenerationTask,{
-      onYield:()=>({continue:"Use tools to continue. Finish only with a single send_message(action=send|silent) call."}),
+      onYield:()=>({continue:"Your ordinary assistant text was NOT sent to QQ. Use send_message({content}) to deliver it; do not repeat already delivered messages. Continue using tools if needed, then call finish_turn({}) to end this turn. If no reply is needed, call finish_turn now."}),
       afterResponse:async(message,api)=>{
         for (const [index,call] of message.content.entries()) {
           if (call.type === "toolCall" && !definitions.some(definition=>definition.function.name === call.name)) {
@@ -58,7 +59,7 @@ export class PiRuntime {
       const entry = storage.sql.exec<{record:string}>("SELECT record FROM entries WHERE id=?",task.input.assistant).toArray()[0];
       const assistant = JSON.parse(entry!.record) as {model?:Array<{content:Array<{type:string;name?:string}>}>};
       const calls = assistant.model?.[0]?.content.filter(part=>part.type === "toolCall") ?? [];
-      if (calls.length > 1 && calls.some(call=>call.name === "send_message")) return {block:"send_message must be the only tool in its response"};
+      if (calls.length > 1 && calls.some(call=>call.name === "send_message" || call.name === "finish_turn")) return {block:"send_message and finish_turn must each be the only tool in their response"};
       return undefined;
     },afterTool:async(call,result,api)=>{
       if (result.isError) await host.auditRejectedCall(call,String(api.taskId));
@@ -137,11 +138,11 @@ export class PiRuntime {
       }
       conversation=await this.harness.conversation(this.conversationId,BACKGROUND_CONTEXT);
       if (!conversation) throw new Error("Missing Pi attempt conversation");
-      const delivery=this.storage.sql.exec<{status:string}>("SELECT status FROM qq_deliveries WHERE turn_id=?",attempt.turn_id).toArray()[0];
-      if (delivery?.status === "planned") this.storage.transactionSync(()=>this.storage.sql.exec("UPDATE qq_deliveries SET status='outcome_unknown',content=NULL,error_code='planned_recovery',updated_at=? WHERE turn_id=? AND status='planned'",Date.now(),attempt.turn_id));
-      if (delivery && delivery.status !== "failed") {
+      this.storage.transactionSync(() => recoverPlannedDeliveries(this.storage.sql,attempt.turn_id));
+      const completed = turnCompletion(this.storage.sql,attempt.turn_id);
+      if (completed) {
         await conversation.abort(BACKGROUND_CONTEXT);
-        return {hasSent:delivery.status !== "silent",termination:delivery.status === "silent" ? "silent" : "sent"};
+        return completed;
       }
       this.assertActive();
       const stored=await this.sqlite.submissionByRequest(this.conversationId,attempt.request_id,BACKGROUND_CONTEXT);
@@ -150,14 +151,21 @@ export class PiRuntime {
       this.harness.resume();
       await awaitWithContext(submission.wait(BACKGROUND_CONTEXT),withAbortSignal(this.controller.signal,BACKGROUND_CONTEXT));
       await conversation.waitForIdle(BACKGROUND_CONTEXT);
-      const terminal=this.storage.sql.exec<{status:string}>("SELECT status FROM qq_deliveries WHERE turn_id=?",attempt.turn_id).toArray()[0];
-      if (terminal && ["sent","outcome_unknown","silent"].includes(terminal.status)) return {hasSent:terminal.status !== "silent",termination:terminal.status === "silent" ? "silent" : "sent"};
+      const completedAfterRun = turnCompletion(this.storage.sql,attempt.turn_id);
+      if (completedAfterRun) return completedAfterRun;
+      if (hasDispatched(this.storage.sql,attempt.turn_id)) return this.storage.transactionSync(() => recordTurnFinish(this.storage.sql,attempt.turn_id));
       return {hasSent:false,error:new Error(this.policyError ?? "model_failed")};
     } catch {
       if (conversation && !this.closed) await conversation.abort(BACKGROUND_CONTEXT);
-      const delivery=this.storage.sql.exec<{status:string}>("SELECT status FROM qq_deliveries WHERE turn_id=?",attempt.turn_id).toArray()[0];
-      if (delivery && ["sent","outcome_unknown","silent"].includes(delivery.status)) return {hasSent:delivery.status !== "silent",termination:delivery.status === "silent" ? "silent" : "sent"};
-      return {hasSent:false,error:new Error(this.policyError ?? "runtime_failed")};
+      const completedAfterError = turnCompletion(this.storage.sql,attempt.turn_id);
+      if (completedAfterError) return completedAfterError;
+      // An interrupted host keeps its checkpoint for reopen; a live failed run
+      // must not regenerate previously delivered text in another business attempt.
+      if (!this.closed && hasDispatched(this.storage.sql,attempt.turn_id)) return this.storage.transactionSync(() => {
+        recoverPlannedDeliveries(this.storage.sql,attempt.turn_id);
+        return recordTurnFinish(this.storage.sql,attempt.turn_id);
+      });
+      return {hasSent:hasDispatched(this.storage.sql,attempt.turn_id),error:new Error(this.policyError ?? "runtime_failed")};
     } finally {clearTimeout(timer);this.active=undefined;this.controller=undefined;this.conversationId=undefined;}
   }
 

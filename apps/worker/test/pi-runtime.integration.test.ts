@@ -16,7 +16,7 @@ it("continues ordinary model text and reacquires one durable submission without 
   sql.exec("INSERT INTO qq_attempts(turn_id,attempt,request_id,started_at,deadline_at,model,max_rounds,vision_enabled,context_limit,input_snapshot_json) VALUES(1,1,'qq-turn:1:attempt:1',?,?,'fixture',3,0,30,?)",now,now+120000,JSON.stringify([{role:'system',content:'private prompt'},{role:'user',content:'actual chat'}]));
   const attempt=sql.exec<AttemptRow>('SELECT * FROM qq_attempts').toArray()[0]!;
   let calls=0;
-  const options={model:'fixture',identity:{chatKind:'group' as const,chatId:'pi-runtime'},client:{complete:async(input:{messages:unknown[]})=>{calls++;expect(input.messages[0]).toEqual({role:'system',content:'private prompt'});return {message:{role:'assistant' as const,content:calls===1?'ordinary text':null,toolCalls:calls===1?[]:[{id:'done',type:'function' as const,function:{name:'send_message',arguments:'{"action":"silent"}'}}]}};}},runtime:{execute:async()=>{sql.exec("INSERT INTO qq_deliveries(turn_id,action,status,tool_task_id,created_at,updated_at) VALUES(1,'silent','silent',100,?,?)",now,now);return {content:'{"outcome":"silent"}',terminal:true,termination:'silent' as const};}}};
+  const options={model:'fixture',identity:{chatKind:'group' as const,chatId:'pi-runtime'},client:{complete:async(input:{messages:unknown[]})=>{calls++;expect(input.messages[0]).toEqual({role:'system',content:'private prompt'});return {message:{role:'assistant' as const,content:calls===1?'ordinary text':null,toolCalls:calls===1?[]:[{id:'done',type:'function' as const,function:{name:'finish_turn',arguments:'{}'}}]}};}},runtime:{execute:async()=>{sql.exec("INSERT INTO qq_turn_finishes VALUES(1,'silent',?)",now);return {content:'{"outcome":"silent"}',terminal:true,termination:'silent' as const};}}};
   const runtime=await PiRuntime.open(state.storage,options);
   expect(await runtime.runAttempt(attempt)).toEqual({hasSent:false,termination:'silent'});
   await runtime.close();
@@ -35,7 +35,7 @@ it("blocks every effect in a mixed terminal round and preserves the logical gene
   let requests=0,sends=0;
   const host=await PiRuntime.open(state.storage,{model:'fixture',identity:{chatKind:'group',chatId:'fixture'},client:{complete:async()=>{
    requests++;
-   return requests === 1 ? fixtureCompletion([fixtureCall('memory_write',{scope:'group',content:'must not persist'}),fixtureCall('send_message',{action:'send',content:'must not send'})]) : fixtureCompletion([], 'ordinary text');
+   return requests === 1 ? fixtureCompletion([fixtureCall('memory_write',{scope:'group',content:'must not persist'}),fixtureCall('finish_turn',{})]) : fixtureCompletion([], 'ordinary text');
   }},runtime:new MemoryToolRuntime(state.storage.sql,{transactionSync:fn=>state.storage.transactionSync(fn),qqClient:{sendText:async()=>{sends++;return {outcome:'sent'};}}})});
   const result=await host.runAttempt(attempt);
   expect(result.error).toMatchObject({message:'max_rounds'});
@@ -55,7 +55,7 @@ it("reopens an interrupted HTTP request at the same generation and request ID",a
   const options={model:'fixture',identity:{chatKind:'group' as const,chatId:'fixture'},client:{complete:async(_input:unknown,signal:AbortSignal)=>{
    requests++;
    if(requests === 1){began();await new Promise<void>((_resolve,reject)=>{signal.addEventListener('abort',()=>reject(signal.reason),{once:true});});}
-   return fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);
+   return fixtureCompletion([fixtureCall('finish_turn',{})]);
   }},runtime:new MemoryToolRuntime(state.storage.sql,{transactionSync:fn=>state.storage.transactionSync(fn)})};
   const first=await PiRuntime.open(state.storage,options),running=first.runAttempt(attempt);
   await started;

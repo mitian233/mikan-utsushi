@@ -12,6 +12,14 @@ describe("system prompt output contract", () => {
     expect(SYSTEM_PROMPT).toContain("send_message");
   });
 
+  it("distinguishes sending from finishing and limits consecutive replies", () => {
+    expect(SYSTEM_PROMPT).toContain("finish_turn");
+    expect(SYSTEM_PROMPT).toContain("发送后可以继续");
+    expect(SYSTEM_PROMPT).toContain("最多发送三条");
+    expect(SYSTEM_PROMPT).not.toContain('action="silent"');
+    expect(SYSTEM_PROMPT).not.toContain("不要在它之后继续调用工具");
+  });
+
   it("states that plain text alone is not delivered", () => {
     expect(SYSTEM_PROMPT).toMatch(/纯文本|普通文本|直接输出|不会(被)?发送|看不到/);
   });

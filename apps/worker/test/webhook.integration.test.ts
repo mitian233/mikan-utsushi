@@ -39,7 +39,7 @@ describe('QQ webhook integration',()=>{
   await runInDurableObject(stub('qq:group:fixture'),async(instance,state)=>{
    const agent=instance as TestAgent;
    agent.schedule=async()=>({id:'controlled'} as never);agent.getRuntimeConfig=()=>fixtureConfig;
-   agent.createModelClient=()=>({complete:async()=>{requests++;if(requests === 1)throw new Error('controlled failure');return fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);}});
+   agent.createModelClient=()=>({complete:async()=>{requests++;if(requests === 1)throw new Error('controlled failure');return fixtureCompletion([fixtureCall('finish_turn',{} )]);}});
    await agent.receiveMessage(fixtureMessage('admin'));await agent.flushPending();await agent.runTurn({turnId:'1'});
    expect(state.storage.sql.exec('SELECT status FROM qq_turns').toArray()).toEqual([{status:'retry_wait'}]);
    state.storage.sql.exec('UPDATE qq_turns SET retry_at=? WHERE id=1',Date.now());
@@ -64,7 +64,7 @@ describe('QQ webhook integration',()=>{
    const agent=instance as TestAgent,requests:Array<{url:string;body:Record<string,unknown>}>=[];let completions=0;
    agent.getRuntimeConfig=()=>fixtureConfig;
    agent.createModelClient=()=>new OpenAICompatibleClient({url:fixtureConfig.llmUrl,apiKey:'synthetic-key',model:'fixture',fetchFn:async()=>{
-    completions++;return Response.json({choices:[{message:{role:'assistant',content:null,tool_calls:[{id:'send-call',type:'function',function:{name:'send_message',arguments:JSON.stringify({action:'send',content:'webhook reply'})}}]}}]});
+    completions++;return Response.json({choices:[{message:{role:'assistant',content:null,tool_calls:[{id:`call-${completions}`,type:'function',function:completions === 1 ? {name:'send_message',arguments:JSON.stringify({content:'webhook reply'})} : {name:'finish_turn',arguments:'{}'}}]}}]});
    }});
    const qq=new QQBotClient({appId:'synthetic-app',appSecret:'synthetic-secret',apiBase:'https://qq.fixture.test',tokenUrl:'https://token.fixture.test',fetchFn:async(url,init)=>{
     requests.push({url:String(url),body:JSON.parse(String(init?.body))});return String(url).includes('token.') ? Response.json({access_token:'synthetic-access-token',expires_in:7200}) : Response.json({id:'confirmed-message'});
@@ -73,10 +73,10 @@ describe('QQ webhook integration',()=>{
    await agent.flushPending();await agent.runTurn({turnId:'1'});
    return {requests,completions,deliveries:state.storage.sql.exec('SELECT status,platform_message_id FROM qq_deliveries').toArray(),messages:state.storage.sql.exec('SELECT direction,status,text FROM qq_messages ORDER BY id').toArray(),schedules:await agent.listSchedules()};
   });
-  expect(observed.completions).toBe(1);expect(observed.requests).toHaveLength(2);
+  expect(observed.completions).toBe(2);expect(observed.requests).toHaveLength(2);
   const send=observed.requests[1]!;
   expect(send.url).toBe(kind === 'group' ? 'https://qq.fixture.test/v2/groups/group-openid-1/messages' : 'https://qq.fixture.test/v2/users/user-openid-1/messages');
-  expect(send.body).toMatchObject({content:'webhook reply'});
+  expect(send.body).toMatchObject({content:'webhook reply',msg_seq:1,msg_id:`message-${eventId}`});
   if(kind === 'group')expect(send.body).toMatchObject({msg_id:'message-e2e-group',message_reference:{message_id:'REFIDX-e2e-group=='}});
   expect(observed.deliveries).toEqual([{status:'sent',platform_message_id:'confirmed-message'}]);
   expect(observed.messages).toEqual([{direction:'inbound',status:'visible',text:kind === 'group' ? 'hello' : 'hello c2c'},{direction:'outbound',status:'visible',text:'webhook reply'}]);

@@ -17,7 +17,7 @@ export function fixtureCompletion(calls:ModelToolCall[]=[],content:string|null=n
 export function seedAttempt(storage:DurableObjectStorage,options:{turnId?:number;attempt?:number;chatKind?:'group'|'c2c';chatId?:string;startedAt?:number;maxRounds?:number;snapshot?:unknown;replyTo?:string;quoteTo?:string}={}):{attempt:AttemptRow;context:ToolExecutionContext} {
  initializeSchema(storage);
  const sql=storage.sql,turnId=options.turnId ?? 1,attempt=options.attempt ?? 1,now=options.startedAt ?? Date.now(),chatKind=options.chatKind ?? 'group',chatId=options.chatId ?? 'fixture';
- sql.exec('INSERT OR IGNORE INTO qq_identity VALUES(1,1,?,?,?)',chatKind,chatId,now);
+ sql.exec('INSERT OR IGNORE INTO qq_identity VALUES(1,2,?,?,?)',chatKind,chatId,now);
  sql.exec("INSERT INTO qq_turns(id,status,attempt_count,created_at) VALUES(?,'active',?,?)",turnId,attempt,now);
  sql.exec(`INSERT INTO qq_attempts(turn_id,attempt,request_id,started_at,deadline_at,model,max_rounds,vision_enabled,context_limit,speaker_id,reply_to_message_id,quote_reference_id,input_snapshot_json)
   VALUES(?,?,?,?,?,'fixture',?,1,30,'member',?,?,?)`,turnId,attempt,`qq-turn:${turnId}:attempt:${attempt}`,now,now+120000,options.maxRounds ?? 6,options.replyTo ?? null,options.quoteTo ?? null,JSON.stringify(options.snapshot ?? [{role:'system',content:'fixture prompt'},{role:'user',content:'fixture chat'}]));

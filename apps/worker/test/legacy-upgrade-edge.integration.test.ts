@@ -124,7 +124,7 @@ it('hands off the persisted legacy retry deadline and advances queued work using
     expect(schedules.map(schedule=>schedule.callback)).toEqual(['wakeProcessor']);
     agent.getRuntimeConfig=()=>fixtureConfig;
     const inputs:string[]=[];
-    agent.createModelClient=()=>({complete:async input=>{inputs.push(JSON.stringify(input.messages));return fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);}});
+    agent.createModelClient=()=>({complete:async input=>{inputs.push(JSON.stringify(input.messages));return fixtureCompletion([fixtureCall('finish_turn',{} )]);}});
     await agent.runTurn({turnId:'1'});
     expect(inputs).toEqual([]);
     sql.exec('UPDATE qq_turns SET retry_at=0 WHERE id=1');
@@ -151,7 +151,7 @@ it('keeps C2C and per-member Memory independent after migration',async()=>{
       if (calls % 2 === 1) return fixtureCompletion([fixtureCall('memory_search',{scope:'user'})]);
       const result=input.messages.findLast(message=>message.role === 'tool');
       results.push(JSON.parse(String(result?.content)));
-      return fixtureCompletion([fixtureCall('send_message',{action:'silent'})]);
+      return fixtureCompletion([fixtureCall('finish_turn',{} )]);
     }});
     sql.exec("UPDATE qq_messages SET user_id='same-member' WHERE id=1");
     await agent.flushPending();await agent.runTurn({turnId:'1'});

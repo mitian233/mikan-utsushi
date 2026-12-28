@@ -16,7 +16,7 @@ async function capture(enabled:boolean,fail=false){
   agent.createModelClient=()=>({complete:async()=>{
    if(fail)throw new Error('PRIVATE-UPSTREAM-ERROR');
    calls++;
-   return calls === 1 ? fixtureCompletion([fixtureCall('memory_write',{scope:'group',content:'PRIVATE-MEMORY-BODY'},'memory-call')]) : fixtureCompletion([fixtureCall('send_message',{action:'silent'},'silent-call')]);
+   return calls === 1 ? fixtureCompletion([fixtureCall('memory_write',{scope:'group',content:'PRIVATE-MEMORY-BODY'},'memory-call')]) : fixtureCompletion([fixtureCall('finish_turn',{} ,'silent-call')]);
   }});
   await agent.receiveMessage({...fixtureMessage('debug'),text:'PRIVATE-CHAT-BODY'});await agent.flushPending();await agent.runTurn({turnId:'1'});
   return {rows:state.storage.sql.exec<{round:number;event:string;payload_json:string}>('SELECT round,event,payload_json FROM qq_turn_debug ORDER BY id').toArray(),audits:state.storage.sql.exec('SELECT arguments_meta_json,result_meta_json FROM qq_tool_audit').toArray()};

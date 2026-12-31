@@ -55,7 +55,19 @@ LLM_API_KEY
 EXA_API_KEY
 ```
 
-模型 URL、模型名、vision 开关、上下文和 retention 使用环境变量；完整配置见 `apps/worker/src/env.ts`。部署时使用 Wrangler Secret，不提供 dashboard 或在线提示词设置。人格与聊天行为来自源代码 `apps/worker/src/prompts/system-prompt.md`，修改后重新部署。
+模型 URL、模型名、vision 开关、上下文和 retention 使用环境变量，完整配置见 `apps/worker/src/env.ts`。生产凭据使用 Wrangler Secret。角色设定见下节，通用聊天规则见 [runtime-protocol.md](apps/worker/src/prompts/runtime-protocol.md)。
+
+## 更换为《偶像大师 闪耀色彩》的其他角色
+
+以芹泽朝日为例。当前所有群聊和私聊共用一张默认角色卡。只需要更换身份和说话方式时，完成第 1、3 步即可。需要让机器人回忆新角色的原作剧情时，同时完成第 2 步。
+
+1. **更换角色卡。** 在 [character-card.ts](apps/worker/src/prompts/character-card.ts) 中复制 `MORINO_RINZE_CARD`，命名为 `SERIZAWA_ASAHI_CARD`。将 `name` 改为「芹泽朝日」，重写 `corePersona`（身份、组合、性格）、`voiceAnchor`（每轮使用的语气提示）、`exampleDialogue`（中日文对话示例）和 `loreEntries`（关键词触发的人物关系与经历）。将文件末尾改为 `export const DEFAULT_CHARACTER_CARD = SERIZAWA_ASAHI_CARD;`。如果暂时只用角色卡，请在 QQ Worker 的本地和线上配置中移除旧的 `STORY_MCP_URL`，避免调用凛世的语料。
+2. **为新角色重建剧情和语气示例。** 当前构建脚本按凛世筛选，需要针对新角色修改以下位置。沿用[语料构建步骤](#从原始数据重建凛世语料)，使用独立的输出目录和上传进度文件。
+   - 在 [build_rinze.py](scripts/build_rinze.py) 的 `load_rinze_profile` 中按上游 `data/profile.csv` 修改匹配条件和返回的档案信息。朝日的 ID 为 `17`，`nameKana` 为 `Serizawa Asahi`。在 `classify_episode` 和 `parse_episode_csv` 两处使用上游目录名 `芹沢あさひ`。
+   - 在 `IDOL_NAME_ZH` 中补上 `"あさひ": "芹泽朝日"`，保留其他人物的姓名映射。按 CSV 中的说话人调整 `classify_speaker`、便签和排除名单，区分本人、合说与「あさひの同級生」等其他人物。在 `extract_style_pairs` 中将排除自身的姓名改为「芹泽朝日」。
+   - 在 [ingest_rinze.py](scripts/ingest_rinze.py) 中把语气样本的说话人前缀 `凛世：` 改为 `朝日：`。可沿用 `rinze_solo`、`rinze_speaks` 等内部字段和输出文件名，构建、切块与检索代码会按这些名称读取数据。
+   - 按[部署指南](docs/deployment.md#创建索引并上传)创建独立索引，例如 `mikan-story-asahi`。将上传命令的 `--index` 和 [Story MCP 配置](apps/story-mcp/wrangler.jsonc)中的 `index_name` 都指向新索引。部署后，用新角色的剧情和对话分别验证两个检索工具，再将 QQ Worker 指向这个服务。
+3. **验证并发布。** 更新 [角色卡测试](apps/worker/src/prompts/index.test.ts) 中对默认角色、台词和人物关系的预期，运行 `pnpm typecheck` 和 `pnpm test`。通过后[重新部署 QQ Worker](docs/deployment.md#4-部署)。切换角色会保留已有会话和记忆，建议用新会话检查自我介绍、组合伙伴和说话方式。
 
 ## 部署 QQ 机器人
 

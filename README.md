@@ -75,7 +75,7 @@ EXA_API_KEY
    - 在 `IDOL_NAME_ZH` 中补上 `"あさひ": "芹泽朝日"`，保留其他人物的姓名映射。按 CSV 中的说话人调整 `classify_speaker`、便签和排除名单，区分本人、合说与「あさひの同級生」等其他人物。在 `extract_style_pairs` 中将排除自身的姓名改为「芹泽朝日」。
    - 在 [ingest_rinze.py](scripts/ingest_rinze.py) 中把语气样本的说话人前缀 `凛世：` 改为 `朝日：`。可沿用 `rinze_solo`、`rinze_speaks` 等内部字段和输出文件名，构建、切块与检索代码会按这些名称读取数据。
    - 按[部署指南](docs/deployment.md#创建索引并上传)创建独立索引，例如 `mikan-story-asahi`。将上传命令的 `--index` 和 [Story MCP 配置](apps/story-mcp/wrangler.jsonc)中的 `index_name` 都指向新索引。部署后，用新角色的剧情和对话分别验证两个检索工具，再将 QQ Worker 指向这个服务。
-3. **验证并发布。** 更新 [角色卡测试](apps/worker/src/prompts/index.test.ts) 中对默认角色、台词和人物关系的预期，运行 `pnpm typecheck` 和 `pnpm test`。通过后[重新部署 QQ Worker](docs/deployment.md#4-部署)。切换角色会保留已有会话和记忆，建议用新会话检查自我介绍、组合伙伴和说话方式。
+3. **验证并发布。** 更新 [角色卡测试](apps/worker/test/prompts/index.test.ts) 中对默认角色、台词和人物关系的预期，运行 `pnpm typecheck` 和 `pnpm test`。通过后[重新部署 QQ Worker](docs/deployment.md#4-部署)。切换角色会保留已有会话和记忆，建议用新会话检查自我介绍、组合伙伴和说话方式。
 
 ## 部署 QQ 机器人
 

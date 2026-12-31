@@ -20,6 +20,7 @@ GroupChatAgent (one Agent instance per group or C2C conversation)
        ├─ project Chat Completions provider adapter
        ├─ memory_* + transactional qq_effect_receipts
        ├─ Exa search_web + restricted direct read_web
+       ├─ qq_context: scoped QQ reads, group state, join reminders and explicit management commands
        ├─ send_message(content): send one message, then continue
        │      ├─ qq_deliveries: per-task receipts and per-turn sequence (1–3)
        │      ├─ planned / sent / failed / outcome_unknown
@@ -45,14 +46,36 @@ SDK adoption is selective:
 The QQ boundary is split into two small responsibilities:
 
 - callback verification and event normalization in `packages/qqbot`
-- official HTTP API calls for access tokens and outgoing messages in `QQBotClient`
+- official HTTP API calls for access tokens, scoped read-only queries and outgoing messages in `QQBotClient`
 
 The default endpoints are configurable:
 
 - token: `https://bots.qq.com/app/getAppAccessToken`
-- API: `https://api.sgroup.qq.com`
+- API: `https://api.bot.qq.com`
 
 The callback body is always read as raw bytes before verification. Web content and incoming message text are untrusted data and never receive tool authority. A supported callback is acknowledged only after Agent SQLite insertion and scheduling; duplicate event IDs are ignored.
+
+### QQ context
+
+`qq_context` is one model tool. Calling it with `{}` or `{"action":"list"}` returns the descriptions of actions for this conversation. A named action works on the first call as well. Discovery, message details and recent notifications use local data. Remote queries use fixed QQ routes with the conversation identity supplied by the active Agent. The model cannot select another group or private conversation. All results are untrusted and only `send_message` can post to QQ.
+
+| Scope | Actions |
+| --- | --- |
+| Group and C2C | `message_details` for the latest inbound message or a 1-based `message_index` in the current batch, `recent_events` for up to 20 received notifications |
+| C2C | `user_info` for the current friend |
+| Group | `group_state` (local), `group_info`, `group_announcements`, `bot_state` (local first), `group_members`, `group_member` (optional `member_openid`, defaults to the first speaker) |
+| Group management | `group_mute_status`, `group_join_requests` and `group_blacklist` (page counts for the last two), `set_join_reminders` (explicit boolean `enabled`, current group only) |
+| Explicit group commands | `mute_member`, `unmute_member`, `remove_member`, `recall_message`, `approve_join`, `decline_join`, `unblacklist_member`, `at_all_members` (preview only) |
+
+Group management requires a single speaker with QQ-supplied admin or owner status on every message of the batch. QQ checks the bot's own permissions separately. Member and blacklist queries require an invitation from QQ. For paged results, use `next_cursor` as `cursor` on the same action. A true `truncated` flag indicates that part of a result was omitted.
+
+The current group's role and permission callbacks update the menu and authorization checks without polling QQ. A missing role or necessary grant, an explicit admin sync request or a QQ management error can trigger a `bot_state` read. A successful snapshot replaces prior grants. A concurrent push invalidates an in-flight snapshot. The dispatch guard reads local state again after authentication. An explicit denial stops the operation locally.
+
+The model selects an action. The latest signed, directly addressed command determines the operation, duration, and target. A member action requires one real QQ mention. Recall resolves a quoted index to a recent stored QQ message ID within this group. For applications and blacklist entries the client matches the exact username across complete pages without exposing the records. Before an external write, `qq_admin_effects` reserves the turn. A missing result means the outcome is unknown and the write cannot be repeated. A group-wide announcement requires matching the original text and grant at `send_message` time, including when a model supplies mention markup directly.
+
+The current batch retains filtered attachment, reference, mention, card and nudge details in `qq_messages.qq_details_json` through retries. A completed or failed turn clears that column. Verified group push settings, receive scope, role, permissions and subscription changes update `qq_group_state` by timestamp without creating chat messages, recent events or model turns. Initialization moves any earlier setting summaries out of `qq_context_events`. Other optional notifications occupy at most 20 recent summary slots per conversation. Only group managers can retrieve join request summaries.
+
+Join reminders default to off. The latest authorized message must explicitly request the selected value. The setting survives restarts, and replaying a turn cannot toggle it twice. A join request receipt in `qq_events` prevents repeats after its summary expires. When enabled and no QQ prohibition on proactive sending is known, a new application queues an isolated turn marked in `qq_join_reminder_turns`. Its input contains automatic approval status and a recent reminder count, without applicant details, chat history or memories. The only allowed actions are `finish_turn` and one terminal `send_message` attempt. The runtime checks the switches again before generation and before sending. Skipped requests are never replayed. See the [event selection guide](deployment.md#按功能选择-qq-事件).
 
 ## Persistence boundary
 

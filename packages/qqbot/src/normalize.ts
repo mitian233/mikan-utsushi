@@ -1,4 +1,5 @@
 import type { ChatMessage, ImageReference } from "@mikan-utsushi/contracts";
+import { messageDetails, messagePlaceholder } from "./message-details";
 import type { QQWebhookPayload } from "./types";
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -24,6 +25,10 @@ function normalizeImages(value: unknown): ImageReference[] {
     if (!url) return [];
 
     const fileId = stringValue(attachment?.filename);
+    const mime = stringValue(attachment?.content_type);
+    // Older callbacks can omit the MIME type. Never override an explicit file/voice type.
+    const image = mime ? /^image\//i.test(mime) : /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(fileId ?? url.split(/[?#]/)[0]);
+    if (!image) return [];
     return fileId ? [{ url, fileId }] : [{ url }];
   });
 }
@@ -61,13 +66,16 @@ export function normalizeQQMessage(payload: QQWebhookPayload): ChatMessage | nul
   const eventId = stringValue(payload.id) ?? messageId;
   if (!data || !messageId || !eventId) return null;
 
-  const text = textValue(data.content);
+  const group = payload.t === "GROUP_AT_MESSAGE_CREATE" || payload.t === "GROUP_MESSAGE_CREATE";
+  if (!group && payload.t !== "C2C_MESSAGE_CREATE") return null;
+  const qqDetails = messageDetails(data, group);
   const images = normalizeImages(data.attachments);
+  const text = textValue(data.content) ?? (images.length ? undefined : messagePlaceholder(qqDetails));
   const replyId = replyToMessageId(data.message_reference);
   const username = stringValue(author?.username);
   if (!text && images.length === 0) return null;
 
-  if (payload.t === "GROUP_AT_MESSAGE_CREATE" || payload.t === "GROUP_MESSAGE_CREATE") {
+  if (group) {
     const groupId = stringValue(data.group_openid);
     const memberOpenId = stringValue(author?.member_openid);
     if (!groupId || !memberOpenId) return null;
@@ -81,6 +89,7 @@ export function normalizeQQMessage(payload: QQWebhookPayload): ChatMessage | nul
       username,
       text,
       images,
+      qqDetails,
       replyToMessageId: replyId,
       requiresReply: payload.t === "GROUP_AT_MESSAGE_CREATE" || mentionsThisBot(data.mentions),
       quoteReferenceId: sceneMsgIdx(data.message_scene),
@@ -101,6 +110,7 @@ export function normalizeQQMessage(payload: QQWebhookPayload): ChatMessage | nul
       username,
       text,
       images,
+      qqDetails,
       replyToMessageId: replyId,
       timestamp: timestamp(data.timestamp),
     };

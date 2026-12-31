@@ -226,3 +226,113 @@ describe("normalizeQQMessage", () => {
     expect(normalizeQQMessage({ op: 0, t: "MESSAGE_CREATE", d: {} })).toBeNull();
   });
 });
+
+describe("current QQ message details", () => {
+  const group = (extra: Record<string, unknown>) => normalizeQQMessage({
+    op: 0, t: "GROUP_MESSAGE_CREATE",
+    d: {
+      id: "event", group_openid: "group",
+      author: {
+        member_openid: "speaker", username: "sender", member_role: "admin", member_nickname: "nickname",
+        avatar: "https://example.test/avatar", bot: false, union_openid: "forbidden",
+      },
+      message_scene: { ext: ["auth_token=forbidden"] }, ...extra,
+    },
+  });
+
+  it("keeps the group role, mentions, references and cards without forwarding raw QQ fields", () => {
+    const result = group({
+      message_type: 103,
+      mentions: [{ member_openid: "other", member_role: "owner", member_nickname: "name", scope: "single", user_openid: "forbidden" }],
+      msg_elements: [{
+        message_type: 102, msg_idx: "idx", msg_elements: [{
+          content: "sample", message_type: 3, ark_data: {
+            ark_type: "miniapp", fields: { title: "title", jump_url: "https://example.test/card", unknown: "forbidden" },
+          },
+        }],
+      }],
+    });
+    expect(result?.text).toBe("[引用消息]");
+    expect(result?.qqDetails).toEqual({
+      message_type: 103,
+      author: { member_role: "admin", member_nickname: "nickname", avatar: "https://example.test/avatar", bot: false },
+      mentions: [{ member_openid: "other", member_role: "owner", member_nickname: "name", scope: "single" }],
+      msg_elements: [{ message_type: 102, msg_idx: "idx", msg_elements: [{
+        message_type: 3, content: "sample", ark_data: { ark_type: "miniapp", fields: { title: "title", jump_url: "https://example.test/card" } },
+      }] }],
+    });
+    expect(JSON.stringify(result)).not.toContain("forbidden");
+  });
+
+  it("keeps voice transcripts and files separate from images, including attachment-only messages", () => {
+    const attachments = [
+      { content_type: "voice", size: 42, asr_refer_text: "sample transcript", url: "https://example.test/forbidden" },
+      { content_type: "file", filename: "data.csv", size: 30, url: "https://example.test/forbidden" },
+      { content_type: "video/mp4", filename: "movie.jpg", url: "https://example.test/forbidden" },
+      { filename: "archive.zip", url: "https://example.test/forbidden" },
+    ];
+    const result = group({ attachments });
+    expect(result?.text).toBe("[语音]");
+    expect(result?.images).toEqual([]);
+    expect(result?.qqDetails?.attachments).toEqual(attachments.map(({ url, ...metadata }) => metadata));
+    expect(JSON.stringify(result)).not.toContain("forbidden");
+    const photo = { content_type: "image/png", width: 10, height: 15, url: "https://example.test/photo" };
+    expect(group({ content: "look", attachments: [...attachments, photo] })).toMatchObject({
+      text: "look", images: [{ url: photo.url }],
+    });
+  });
+
+  it("accepts C2C nudges without group roles or identifiers", () => {
+    const result = normalizeQQMessage({
+      op: 0, t: "C2C_MESSAGE_CREATE", d: {
+        id: "event", author: { user_openid: "user", member_role: "owner", avatar: "https://example.test/avatar" },
+        mentions: [{ member_openid: "forbidden" }], message_type: 104,
+        nudge: { from: { user_openid: "user", union_openid: "forbidden" }, to: { username: "bot" }, action: "戳一戳" },
+      },
+    });
+    expect(result?.text).toBe("[戳一戳]");
+    expect(result?.qqDetails).toEqual({
+      message_type: 104, author: { avatar: "https://example.test/avatar" },
+      nudge: { from: { user_openid: "user" }, to: { username: "bot" }, action: "戳一戳" },
+    });
+  });
+
+  it("ignores unknown author roles and bounds nested and oversized content while retaining valid roles", () => {
+    const invalid = group({ author: { member_openid: "speaker", member_role: ["admin"] }, content: "text" });
+    expect(invalid?.qqDetails?.author?.member_role).toBeUndefined();
+    let nested: Record<string, unknown> = { content: "too deep" };
+    for (let i = 0; i < 10; i++) nested = { msg_elements: [nested] };
+    const result = group({
+      message_type: 102,
+      msg_elements: [nested, ...Array(300).fill({ content: "群".repeat(30_000) })],
+    });
+    expect(result?.text).toBe("[聊天记录]");
+    expect(result?.qqDetails).toMatchObject({ author: { member_role: "admin" }, truncated: true });
+    const encoded = JSON.stringify(result?.qqDetails);
+    expect(encoded).not.toContain("too deep");
+    expect(new TextEncoder().encode(encoded).length).toBeLessThanOrEqual(12 * 1024);
+  });
+});
+
+it("keeps card titles but excludes embedded credentials and non-web links in optional details", () => {
+  const message = normalizeQQMessage({
+    op: 0, t: "C2C_MESSAGE_CREATE",
+    d: {
+      id: "event", author: { user_openid: "user", avatar: "https://example.test/avatar?auth_token=forbidden" },
+      ark_data: { fields: { title: "card", jump_url: "https://bad:forbidden@example.test", preview: "javascript:forbidden" } },
+    },
+  });
+  expect(message?.text).toBe("[分享卡片]");
+  expect(message?.qqDetails?.ark_data).toEqual({ fields: { title: "card" } });
+  expect(JSON.stringify(message?.qqDetails)).not.toContain("forbidden");
+});
+
+it("keeps the trusted group reference index apart from the command's own quote index", () => {
+  const normalized = normalizeQQMessage({ op: 0, t: "GROUP_AT_MESSAGE_CREATE", d: {
+    id: "id", group_openid: "group", author: { member_openid: "mod", member_role: "admin" }, content: "撤回这条消息",
+    message_scene: { ext: ["ref_msg_idx=REFIDX_other==", "msg_idx=REFIDX_this==", "auth_token=private-value"] },
+  } });
+  expect(normalized?.qqDetails?.ref_msg_idx).toBe("REFIDX_other==");
+  expect(normalized?.quoteReferenceId).toBe("REFIDX_this==");
+  expect(JSON.stringify(normalized)).not.toContain("private-value");
+});

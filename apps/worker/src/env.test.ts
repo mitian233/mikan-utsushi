@@ -16,7 +16,7 @@ function validEnv(overrides: Record<string, string | undefined> = {}): Env {
 describe("parseRuntimeConfig", () => {
   it("uses the documented defaults", () => {
     expect(parseRuntimeConfig(validEnv())).toMatchObject({
-      qqApiBase: "https://api.sgroup.qq.com",
+      qqApiBase: "https://api.bot.qq.com",
       qqTokenUrl: "https://bots.qq.com/app/getAppAccessToken",
       llmUrl: "https://api.deepseek.com/chat/completions",
       model: "deepseek-chat",

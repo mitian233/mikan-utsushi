@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import type { ChatMessage } from "@mikan-utsushi/contracts";
 import {
+  normalizeQQContextEvent,
   normalizeQQMessage,
   signQQValidationResponse,
   verifyQQWebhookSignature,
+  type QQContextEvent,
   type QQWebhookPayload,
 } from "@mikan-utsushi/qqbot";
 import { GroupChatAgent } from "./agents/group-chat-agent";
@@ -130,10 +133,11 @@ async function handleQQWebhook(request: Request, env: Env): Promise<Response> {
   if (!valid) return json({ error: "invalid signature" }, 401);
 
   if (payload.op === OP_DISPATCH) {
-    const message = normalizeQQMessage(payload);
-    if (message) {
+    const callback = normalizeQQMessage(payload) ?? normalizeQQContextEvent(payload, value =>
+      createHash("sha256").update(value).digest("hex"));
+    if (callback) {
       try {
-        await enqueueMessage(message, env);
+        await routeQQCallback(callback, env);
       } catch {
         return json({ error: "agent unavailable" }, 503);
       }
@@ -143,15 +147,12 @@ async function handleQQWebhook(request: Request, env: Env): Promise<Response> {
   return json({ op: OP_HTTP_CALLBACK_ACK, d: 0 });
 }
 
-async function enqueueMessage(message: ChatMessage, env: Env): Promise<void> {
-  const agentName = message.chatKind === "group"
-    ? `qq:group:${message.chatId}`
-    : `qq:c2c:${message.chatId}`;
+async function routeQQCallback(callback: ChatMessage | QQContextEvent, env: Env): Promise<void> {
+  const agentName = `qq:${callback.chatKind}:${callback.chatId}`;
   const id = env.GROUP_CHAT_AGENT.idFromName(agentName);
-  const stub = env.GROUP_CHAT_AGENT.get(id) as unknown as {
-    receiveMessage(input: ChatMessage): Promise<{ accepted: true; duplicate: boolean }>;
-  };
-  await stub.receiveMessage(message);
+  const stub = env.GROUP_CHAT_AGENT.get(id) as unknown as Pick<GroupChatAgent, "receiveMessage" | "receiveContextEvent">;
+  if ("summary" in callback) await stub.receiveContextEvent(callback);
+  else await stub.receiveMessage(callback);
 }
 
 function isWebhookPayload(value: unknown): value is QQWebhookPayload {

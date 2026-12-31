@@ -5,12 +5,14 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { createPiModels, type PiCompletionClient, type ModelMessage } from "@mikan-utsushi/model-provider";
 import { DEFAULT_CHARACTER_CARD } from "../prompts";
 import { appendVoiceAnchor } from "./context";
+import { qqContextDefinition } from "./qq-context";
+import { mayInspectManagement } from "./group-admin";
+import { joinReminder } from "./join-reminders";
 import { DurableSqliteDatabase, cleanupExecution } from "./pi-storage";
 import { MEMORY_TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION, hashAuditIdentifier, sanitizeAuditToolName, summarizeToolArguments, summarizeToolResult } from "./tool-runtime";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
 
 const AttemptLink = defineDocFamily<{conversationId:number},number>({kind:"app.qq-attempt-link",version:1,scope:"session",family:true,initial:conversationId=>({conversationId}),checkpointWhen:()=>true});
-const definitions = [...MEMORY_TOOL_DEFINITIONS,...WEB_TOOL_DEFINITIONS,SEND_MESSAGE_TOOL_DEFINITION,FINISH_TURN_TOOL_DEFINITION];
 export const ORDINARY_TEXT_CONTINUATION="普通 assistant 文本没有发送到 QQ。要发送请调用 send_message({content})，已经发送成功的内容不要重复。需要的话继续使用工具，完成后调用 finish_turn({}) 结束本轮；不需要回应时直接调用 finish_turn。";
 export interface PiRuntimeOptions {
   model: string;
@@ -33,6 +35,8 @@ export class PiRuntime {
 
   static async open(storage:DurableObjectStorage,options:PiRuntimeOptions):Promise<PiRuntime> {
     const host = new PiRuntime(storage,options),registry = createRegistry();
+    const qqTool = qqContextDefinition(options.identity.chatKind, true);
+    const definitions = [...MEMORY_TOOL_DEFINITIONS, ...WEB_TOOL_DEFINITIONS, qqTool, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION];
     const models = createPiModels({model:options.model,client:{complete:(input,signal)=>{
       host.assertActive();
       return options.client.complete(input,AbortSignal.any([signal,host.controller!.signal]));
@@ -45,6 +49,11 @@ export class PiRuntime {
       const baseMessages = [...snapshot, ...input.messages.slice(placeholder + 1)];
       const prepared = {
         ...input,
+        tools: joinReminder(storage.sql, attempt.turn_id) ? input.tools.filter(tool =>
+          tool.function.name === "send_message" || tool.function.name === "finish_turn") : input.tools.map(tool => {
+          if (tool.function.name !== "qq_context" || options.identity.chatKind !== "group") return tool;
+          return qqContextDefinition("group", mayInspectManagement(storage.sql, attempt.turn_id, attempt.speaker_id), storage.sql);
+        }),
         messages: appendVoiceAnchor(baseMessages, options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor),
       };
       host.debug("model_request",prepared,round);

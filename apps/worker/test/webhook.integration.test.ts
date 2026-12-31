@@ -7,7 +7,7 @@ import worker from '../src/index';
 import type { GroupChatAgent } from '../src/agents/group-chat-agent';
 import { MemoryToolRuntime } from '../src/agents/tool-runtime';
 import type { Env,RuntimeConfig } from '../src/env';
-import { fixtureCall,fixtureCompletion,fixtureConfig,fixtureMessage } from './runtime-fixtures';
+import { fixtureCall,fixtureCompletion,fixtureConfig,fixtureMessage,seedAttempt } from './runtime-fixtures';
 
 vi.mock('@mikan-utsushi/qqbot',async()=>{
  const actual=await vi.importActual<typeof QQBotModule>('@mikan-utsushi/qqbot');
@@ -30,6 +30,87 @@ function storedRows(name:string){return runInDurableObject(stub(name),(_instance
 afterEach(async()=>{await reset();});
 
 describe('QQ webhook integration',()=>{
+ it('deduplicates join applications across envelope IDs, excludes secrets and keeps summaries private to admins',async()=>{
+  const application=(id:string)=>({op:0,id,t:'GROUP_JOIN_REQUEST',d:{
+   group_openid:'requests',join_request_id:'sensitive-request',member_openid:'sensitive-person',
+   apply_at:'2026-12-31T09:00:00+08:00',apply_source:'invited',verify_info:{verify_message:'sensitive-answer'},
+  }});
+  for (const id of ['first','retry']) expect((await sendWebhook(application(id))).status).toBe(200);
+  await runInDurableObject(stub('qq:group:requests'),async(_instance,state)=>{
+   const sql=state.storage.sql;
+   expect(sql.exec('SELECT * FROM qq_turns').toArray()).toEqual([]);
+   expect(sql.exec('SELECT * FROM qq_messages').toArray()).toEqual([]);
+   const rows=sql.exec('SELECT * FROM qq_context_events').toArray();
+   expect(rows).toHaveLength(1);
+   expect(JSON.stringify([rows,sql.exec('SELECT * FROM qq_events').toArray()])).not.toContain('sensitive');
+   const {context}=seedAttempt(state.storage,{chatId:'requests'});
+   const runtime=new MemoryToolRuntime(sql);
+   const inspect=async()=>JSON.parse((await runtime.execute(fixtureCall('qq_context',{action:'recent_events'}),context)).content).data.events;
+   expect(await inspect()).toEqual([]);
+   sql.exec("INSERT INTO qq_events VALUES('auth',0)");
+   sql.exec(`INSERT INTO qq_messages(direction,event_id,status,user_id,turn_id,batch_position,qq_details_json,created_at)
+     VALUES('inbound','auth','batched','member',1,0,'{"author":{"member_role":"admin"}}',0)`);
+   expect(await inspect()).toEqual([{type:'GROUP_JOIN_REQUEST',timestamp:Date.parse('2026-12-31T09:00:00+08:00'),apply_source:'invited',auto_approved:false}]);
+  });
+ });
+ it('persists group switches as latest settings only, never in chat, events or inference work',async()=>{
+  const send = async (t:string, timestamp:number, extra:Payload={}) => {
+   const response=await sendWebhook({op:0,id:`${t}-${timestamp}`,t,d:{group_openid:'state',timestamp,...extra}});
+   expect(response.status).toBe(200);
+  };
+  await send('GROUP_BOT_PROACTIVE_MSG_CHANGE',101,{allow_proactive_msg:false});
+  await send('GROUP_BOT_PROACTIVE_MSG_CHANGE',100,{allow_proactive_msg:true});
+  await send('GROUP_BOT_RECV_SCOPE_CHANGE',102,{recv_msg_setting:'mention_and_context'});
+  await send('GROUP_MSG_RECEIVE',103);
+  await send('GROUP_MSG_REJECT',104);
+  await send('GROUP_MEMBER_ROLE_CHANGE',105,{member_role:'admin',admin_permissions:[{permission:'remove_member',group_authorized:true}]});
+  await send('GROUP_BOT_PERMISSION_CHANGE',106,{changes:[{permission:'at_all_members',enabled:false}]});
+  await send('SUBSCRIBE_MESSAGE_STATUS',107,{result:[{template_id:8,op:1,update_ts:107,subscribe_id:'sensitive'}]});
+  await runInDurableObject(stub('qq:group:state'),async(instance,state)=>{
+   const sql=state.storage.sql;
+   for (const table of ['qq_messages','qq_events','qq_context_events','qq_turns','qq_attempts','qq_turn_debug','qq_deliveries']) {
+    expect(sql.exec(`SELECT * FROM ${table}`).toArray(),table).toEqual([]);
+   }
+   expect((await (instance as GroupChatAgent).listSchedules()).filter(s=>['flushPending','wakeProcessor'].includes(s.callback))).toEqual([]);
+   const rows=sql.exec('SELECT * FROM qq_group_state').toArray();
+   expect(JSON.stringify(rows)).not.toContain('sensitive');
+   const {context}=seedAttempt(state.storage,{chatId:'state'});
+   const runtime=new MemoryToolRuntime(sql);
+   const read=await runtime.execute(fixtureCall('qq_context',{action:'group_state'}),context);
+   expect(JSON.parse(read.content).data).toMatchObject({
+    legacy_msg_enabled:false,allow_proactive_msg:false,recv_msg_setting:'mention_and_context',
+    member_role:'admin',admin_permissions:{remove_member:true,at_all_members:false},
+    subscriptions:[expect.objectContaining({template_id:8,allowed:true})],join_reminders_enabled:false,
+   });
+  });
+ });
+ it('keeps bounded, verified local QQ event summaries per chat without starting a conversation',async()=>{
+  const group=(n:number)=>({id:`evt-${n}`,op:0,t:'GROUP_MEMBER_ADD',d:{
+   group_openid:'shared',member_openid:`member-${n}`,timestamp:1726358400+n,union_openid:'skip-private',
+  }});
+  expect((await sendWebhook(group(1),{signature:'bad'})).status).toBe(401);
+  for(let i=2;i<=22;i++)expect((await sendWebhook(group(i))).status).toBe(200);
+  expect((await sendWebhook(group(21))).status).toBe(200);
+  expect((await sendWebhook({id:'evt-22',op:0,t:'FRIEND_ADD',d:{
+   openid:'shared',timestamp:1726358401,scene:1003,scene_param:'skip-private',
+  }})).status).toBe(200);
+  const inspect=(kind:'group'|'c2c')=>runInDurableObject(stub(`qq:${kind}:shared`),async(_instance,state)=>{
+   const sql=state.storage.sql;
+   expect(sql.exec('SELECT * FROM qq_messages').toArray()).toEqual([]);
+   expect(sql.exec('SELECT * FROM qq_turns').toArray()).toEqual([]);
+   const stored=sql.exec('SELECT * FROM qq_context_events').toArray();
+   expect(JSON.stringify(stored)).not.toContain('skip-private');
+   expect(stored).toHaveLength(kind==='group'?20:1);
+   const {context}=seedAttempt(state.storage,{chatKind:kind,chatId:'shared'});
+   const runtime=new MemoryToolRuntime(sql);
+   const result=await runtime.execute(fixtureCall('qq_context',{action:'recent_events'}),context);
+   return JSON.parse(result.content).data.events;
+  });
+  const groups=await inspect('group');
+  expect(groups[0]).toMatchObject({type:'GROUP_MEMBER_ADD',member_openid:'member-22'});
+  expect(groups.at(-1)).toMatchObject({member_openid:'member-3'});
+  expect(await inspect('c2c')).toEqual([{type:'FRIEND_ADD',timestamp:1726358401000,scene:1003}]);
+ });
  it('requires the admin secret for manual retries',async()=>{
   const response=await worker.fetch(new Request('https://worker.test/admin/retry-turn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({agentName:'qq:group:fixture',turnId:'1'})}),{...workerEnv,ADMIN_RETRY_SECRET:'synthetic-admin-secret'});
   expect(response.status).toBe(401);

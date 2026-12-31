@@ -1,4 +1,5 @@
 import type { ConversationIdentity } from "./runtime-types";
+import { applyGroupState } from "./group-state";
 import { migrateLegacyDatabase } from "./legacy-migration";
 
 export type MessageStatus = "pending" | "batched" | "visible" | "failed";
@@ -20,6 +21,18 @@ CREATE TABLE IF NOT EXISTS qq_events (
   received_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS qq_context_events (
+  event_id TEXT PRIMARY KEY NOT NULL,
+  summary_json TEXT NOT NULL CHECK (json_valid(summary_json) AND json_type(summary_json)='object')
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS qq_group_state (
+  state_key TEXT PRIMARY KEY NOT NULL,
+  value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+  updated_at INTEGER NOT NULL,
+  event_id TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS qq_turns (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   status TEXT NOT NULL CHECK (status IN ('queued', 'active', 'retry_wait', 'completed', 'failed')),
@@ -37,6 +50,19 @@ CREATE TABLE IF NOT EXISTS qq_turns (
 CREATE UNIQUE INDEX IF NOT EXISTS qq_one_active_turn ON qq_turns ((1))
   WHERE status IN ('active', 'retry_wait');
 CREATE INDEX IF NOT EXISTS qq_queued_turns ON qq_turns (id) WHERE status = 'queued';
+
+CREATE TABLE IF NOT EXISTS qq_join_reminder_turns (
+  turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
+  auto_approved INTEGER NOT NULL CHECK (auto_approved IN (0,1))
+) STRICT;
+
+-- A single explicit command can have at most one external management effect.
+-- A missing response is an uncertain outcome, never a reason to dispatch again.
+CREATE TABLE IF NOT EXISTS qq_admin_effects (
+  turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
+  action TEXT NOT NULL,
+  result_json TEXT CHECK(result_json IS NULL OR json_valid(result_json))
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS qq_attempts (
   turn_id INTEGER NOT NULL REFERENCES qq_turns(id),
@@ -231,11 +257,32 @@ function migrateContinuousDeliverySchema(storage: DurableObjectStorage): void {
   sql.exec("UPDATE qq_identity SET schema_version=2 WHERE singleton=1");
 }
 
+// Earlier versions kept group settings among the last 20 optional notifications.
+function migrateGroupSettings(sql: SqlStorage): void {
+  const group = sql.exec<{chat_id:string}>("SELECT chat_id FROM qq_identity WHERE chat_kind='group'").toArray()[0];
+  if (!group) return;
+  const summaries = sql.exec<{event_id:string;summary_json:string}>("SELECT event_id,summary_json FROM qq_context_events ORDER BY rowid").toArray();
+  for (const row of summaries) {
+    if (applyGroupState(sql, {
+      chatKind: "group", chatId: group.chat_id, eventId: row.event_id, summary: JSON.parse(row.summary_json),
+    })) sql.exec("DELETE FROM qq_context_events WHERE event_id=?", row.event_id);
+  }
+}
+
 export function initializeSchema(storage: DurableObjectStorage, identity?: ConversationIdentity): void {
   storage.transactionSync(() => {
     for (const statement of SCHEMA_STATEMENTS) storage.sql.exec(statement).toArray();
     migrateLegacyDatabase(storage,identity);
     migrateContinuousDeliverySchema(storage);
+    migrateGroupSettings(storage.sql);
+    const columns = storage.sql.exec<{name:string}>("PRAGMA table_info(qq_messages)").toArray();
+    if (!columns.some(column => column.name === "own_ref_idx")) {
+      storage.sql.exec("ALTER TABLE qq_messages ADD COLUMN own_ref_idx TEXT");
+    }
+    if (!columns.some(column => column.name === "qq_details_json")) {
+      storage.sql.exec(`ALTER TABLE qq_messages ADD COLUMN qq_details_json TEXT
+        CHECK (qq_details_json IS NULL OR (json_valid(qq_details_json) AND json_type(qq_details_json)='object'))`);
+    }
     const version = storage.sql.exec<{schema_version:number}>("SELECT schema_version FROM qq_identity WHERE singleton = 1").toArray()[0]?.schema_version;
     if (version !== undefined && version !== 2) throw new Error("Unsupported QQ schema version");
   });

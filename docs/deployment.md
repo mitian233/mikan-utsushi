@@ -55,7 +55,7 @@ pnpm exec wrangler secret put EXA_API_KEY
 | --- | --- | --- | --- |
 | `LLM_CHAT_COMPLETIONS_URL` | 是 | 无 | 完整的 Chat Completions URL，含路径 |
 | `LLM_MODEL` | 是 | 无 | 模型名 |
-| `QQ_API_BASE` | 否 | `https://api.sgroup.qq.com` | 生产保持默认 |
+| `QQ_API_BASE` | 否 | `https://api.bot.qq.com` | 生产保持默认 |
 | `QQ_TOKEN_URL` | 否 | `https://bots.qq.com/app/getAppAccessToken` | 生产保持默认 |
 | `VISION_ENABLED` | 否 | `true` | 只能是 `true` 或 `false` |
 | `CONTEXT_MESSAGE_LIMIT` | 否 | `30` | 自动注入模型上下文的最新可见聊天消息条数，正整数 |
@@ -103,6 +103,70 @@ https://<你的 worker 域名>/webhooks/qq
 - `op 0` 的 `GROUP_AT_MESSAGE_CREATE` / `GROUP_MESSAGE_CREATE` 与 `C2C_MESSAGE_CREATE`。两者字段相同；QQ 也可能在未开全量时把 @ 消息推成 `GROUP_MESSAGE_CREATE`。只有确认圈了 bot 的群消息才会被动回复：`GROUP_AT_MESSAGE_CREATE`，或 `GROUP_MESSAGE_CREATE` 且 `mentions[].is_you === true`。发送时 `msg_id` 用 inbound `d.id`（被动权限，否则会变成主动消息/圈人），`message_reference.message_id` 用 `message_scene.ext` 里的 `msg_idx`（`REFIDX_...`，才会显示成回复到原消息）。
 
 QQ 平台会先发起验证握手，因此部署完成后再注册回调。校验失败会返回 401。
+
+### 按功能选择 QQ 事件
+
+在 [QQ 开放平台的 Webhook 设置](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/webhook.html)按需选择监听事件。下表使用 QQ 的事件名，后台可选项以当前账号为准。程序不会替你开通任何推送。
+
+**基础建议**　只需要群内 @ 回复和私聊时，选择下表前两项。需要机器人理解未 @ 它的群内对话时，再考虑全量群消息。全量模式会增加处理的消息量和模型调用开销。
+
+| 需要的功能 | 选择的消息事件 | 说明 |
+| --- | --- | --- |
+| 在群内 @ 机器人 | [`GROUP_AT_MESSAGE_CREATE`](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html) | 普通群聊入口 |
+| C2C 私聊 | [`C2C_MESSAGE_CREATE`](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/c2c_message_create.html) | 只使用群聊时可不选 |
+| 接收未 @ 机器人的群消息 | [`GROUP_MESSAGE_CREATE`](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html) | 可选，实际范围还取决于群内接收设置 |
+
+**以下查询无需额外推送。** 群资料、公告、机器人状态、成员、禁言、入群申请数量、黑名单数量和私聊好友资料由机器人按需查询。成员和黑名单查询需 QQ 内邀，禁言和入群申请查询需机器人有群管理员身份。查询当前消息的引用、@ 对象、语音转写、附件、分享卡片和戳一戳使用该条消息已携带的数据。
+
+**入群申请提醒**　需要群内提醒时，勾选 [`GROUP_JOIN_REQUEST`](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_join_request.html)，并将机器人设为群管理员。建议同时勾选 `GROUP_BOT_PROACTIVE_MSG_CHANGE`，让机器人知道 QQ 是否允许发主动消息。仅查询入群申请数量无需勾选这两项。
+
+提醒按群保存，默认关闭。群主或管理员在群里 @ 机器人说「开启入群申请提醒」或「关闭入群申请提醒」即可修改。问「入群申请提醒开了吗？」只查询当前设置。QQ 没有提供发言人身份、同一批消息中有多位发言人或在私聊中时，均不能修改。
+
+开启后，每条新申请都会交给模型决定是否提醒和怎么说，最多发一条，不代为审批。机器人只收到申请是否已自动批准和近期提醒次数，不会收到申请人资料或验证内容。重复推送不会重复提醒。收到 QQ 禁止主动消息的通知后，提醒暂停，恢复时不补发期间的申请。关闭或暂停期间的申请不调用模型。
+
+**群设置**　按需要勾选下表事件。这些变更只更新本群保存的状态，不写入聊天记录或最近事件，也不触发模型。用 `qq_context({"action":"group_state"})` 查询。没有收到变更的字段表示未知。需要群管理功能时，建议同时勾选角色和权限两项。
+
+| 需要保存的状态 | 对应事件 |
+| --- | --- |
+| 机器人主动消息开关 | `GROUP_BOT_PROACTIVE_MSG_CHANGE` |
+| 机器人接收群消息的范围 | `GROUP_BOT_RECV_SCOPE_CHANGE` |
+| 机器人的群内角色及获任管理员时的权限 | `GROUP_MEMBER_ROLE_CHANGE` |
+| 管理权限逐项变更 | `GROUP_BOT_PERMISSION_CHANGE` |
+| 群订阅消息授权 | `SUBSCRIBE_MESSAGE_STATUS`，按模板保存授权状态，不保存订阅凭据 |
+| 旧版群推送开关 | `GROUP_MSG_RECEIVE`、`GROUP_MSG_REJECT`，兼容旧推送。[QQ 已合并到接收范围变更](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)，无需另选 |
+
+**其他可选通知**　需要用 `qq_context({"action":"recent_events"})` 回看时才勾选。每个会话保留最近收到的 20 条摘要，包括仅群主或管理员可查的入群申请摘要。下表通知不会触发回复，未开通的事件不会补录。结果为空只表示没有收到记录。
+
+| 希望回看的变化 | 对应事件 |
+| --- | --- |
+| 群成员加入或退出 | `GROUP_MEMBER_ADD`、`GROUP_MEMBER_REMOVE` |
+| 机器人被拉入群或移出群 | `GROUP_ADD_ROBOT`、`GROUP_DEL_ROBOT` |
+| 用户添加或删除机器人好友 | `FRIEND_ADD`、`FRIEND_DEL` |
+| 私聊主动推送开关 | `C2C_MSG_RECEIVE`、`C2C_MSG_REJECT` |
+| 私聊订阅授权数量变化 | `SUBSCRIBE_MESSAGE_STATUS` |
+| 点赞、点踩等无需回应的互动 | `INTERACTION_CREATE`，仅记录类型 13、14、15、16、18、19。按钮和快捷菜单回调尚未接入 |
+
+本项目不接收频道事件。
+
+### 群管理指令
+
+群主或管理员在群内 @ 机器人，每次发一条明确的指令。发令人的身份来自 QQ 随消息提供的群内角色。私聊、普通成员、转述、只有昵称却没有实际 @ 的成员操作，以及多人混在同一批的对话均不能执行管理操作。
+
+机器人的权限按群保存。[群成员角色变更](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_member_role_change.html)会告知机器人是否为管理员，获任时通常附带完整授权。[管理员权限变更](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_permission_change.html)只更新发生变化的项目。查询和执行优先使用这些记录，已知无权时直接拒绝。缺少判断所需的记录、QQ 返回管理操作错误，或管理员明确要求同步时，才查询[机器人群内状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)。更新权限不会重做失败的操作。
+
+下表省略开头的 @机器人。示例中的 @小白 代表从群成员中实际选择一个人。
+
+| 指令示例 | 执行条件 |
+| --- | --- |
+| 你有哪些群管理权限？ / 同步群管理权限 | 前者查看现有记录，后者主动更新 |
+| 禁言 @小白 10分钟 / 把 @小白 的禁言改为 2小时 / 解除禁言 @小白 | [成员禁言](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_restrict_chat_setting.post.html)只操作一名普通成员。时长用数字加秒、分钟、小时或天，最多 30 天 |
+| 把 @小白 移出群聊 | 需开通[移除群成员](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html)并获得群主授权 |
+| 引用目标消息后说「撤回这条消息」 | [限两分钟内](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)。机器人必须收到并能匹配原消息，撤回普通成员的消息还需群主授权。只接收 @ 消息时，未收到的原消息无法撤回 |
+| 同意小白的入群申请 / 拒绝小白的入群申请 / 拒绝小白的入群申请并拉黑 | [审批](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_approval_join_request_member_openid.post.html)与申请提醒相互独立。只在明确要求时一并拉黑 |
+| 将小白移出黑名单 | [群黑名单](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.post.html)需要 QQ 内邀权限 |
+| 通知全体成员：今晚八点开会 | 须获群主授权，按提供的原文发送。[每群每自然日一次](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html#群聊) |
+
+审批和移出黑名单按完整昵称匹配。名单最多核对 5 页，每页 50 条。没有匹配、重名或无法核对完整名单均不执行。申请人标识、申请编号、验证内容和黑名单明细不会发送给模型。网络中断导致执行结果不确定时，在 QQ 中核实结果后再决定是否发新指令。
 
 ## 6. 部署后验证
 

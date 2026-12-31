@@ -1,6 +1,8 @@
-import type { QQAccessTokenResponse, QQBotClientOptions, QQMessageTarget, QQSendResult } from "./types";
+import { findGroupTarget, managementRequest, managementResponse } from "./management";
+import { parseQueryResponse, queryPath, readBoundedJson } from "./query";
+import type { QQAccessTokenResponse, QQBotClientOptions, QQGroupAdminRequest, QQMessageTarget, QQQueryRequest, QQSendResult } from "./types";
 
-const DEFAULT_API_BASE = "https://api.sgroup.qq.com";
+const DEFAULT_API_BASE = "https://api.bot.qq.com";
 const DEFAULT_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -29,8 +31,75 @@ export class QQBotClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
-  async sendText(target: QQMessageTarget, content: string, signal?: AbortSignal): Promise<QQSendResult> {
+  async query(request: QQQueryRequest, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return { error: "qq_aborted" };
+    try {
+      const path = queryPath(request);
+      if (!path) return { error: "qq_invalid_request" };
+      const token = await this.getAccessToken(signal);
+      signal?.throwIfAborted();
+      return await this.fetchWithTimeout(this.apiBase + path, {
+        method: "GET",
+        redirect: "manual",
+        headers: { Authorization: `QQBot ${token}` },
+      }, signal, response => parseQueryResponse(request.action, response));
+    } catch (error) {
+      if (signal?.aborted) return { error: "qq_aborted" };
+      if (error instanceof QQTokenError) return { error: "qq_auth_failed" };
+      if (error instanceof URIError) return { error: "qq_invalid_request" };
+      return { error: isTimeoutError(error) ? "qq_timeout" : "qq_query_failed" };
+    }
+  }
+
+  async resolveGroupTarget(targetId: string, kind: "join" | "blacklist", username: string, signal?: AbortSignal) {
+    if (signal?.aborted) return { error: "qq_aborted" };
+    try {
+      return await findGroupTarget(targetId, kind, username, async path => {
+        signal?.throwIfAborted();
+        const token = await this.getAccessToken(signal);
+        signal?.throwIfAborted();
+        return this.fetchWithTimeout(this.apiBase + path, {
+          method: "GET", redirect: "manual", headers: { Authorization: `QQBot ${token}` },
+        }, signal, async response => ({
+          status: response.status, data: await readBoundedJson(response).catch(() => null),
+        }));
+      });
+    } catch (error) {
+      if (signal?.aborted) return { error: "qq_aborted" };
+      if (error instanceof QQTokenError) return { error: "qq_auth_failed" };
+      return { error: isTimeoutError(error) ? "qq_timeout" : "qq_incomplete_list" };
+    }
+  }
+
+  async manage(request: QQGroupAdminRequest, signal?: AbortSignal, beforeDispatch?: () => boolean): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return { error: "qq_aborted" };
+    let dispatched = false;
+    try {
+      const action = request.action;
+      const operation = managementRequest(request);
+      if (!operation) return { error: "qq_invalid_request" };
+      const token = await this.getAccessToken(signal);
+      signal?.throwIfAborted();
+      if (beforeDispatch && beforeDispatch() !== true) return { error: "qq_dispatch_blocked" };
+      signal?.throwIfAborted();
+      dispatched = true;
+      return await this.fetchWithTimeout(this.apiBase + operation.path, {
+        method: operation.method, redirect: "manual", body: operation.body,
+        headers: { Authorization: `QQBot ${token}`, "Content-Type": "application/json" },
+      }, signal, response => managementResponse(action, response));
+    } catch (error) {
+      if (dispatched) return { error: "qq_outcome_unknown" };
+      if (signal?.aborted) return { error: "qq_aborted" };
+      if (error instanceof QQTokenError) return { error: "qq_auth_failed" };
+      if (error instanceof URIError) return { error: "qq_invalid_request" };
+      return { error: isTimeoutError(error) ? "qq_timeout" : "qq_dispatch_blocked" };
+    }
+  }
+
+  async sendText(target: QQMessageTarget, content: string, signal?: AbortSignal, beforeDispatch?: () => boolean): Promise<QQSendResult> {
     if (target.sequence !== undefined && (!Number.isSafeInteger(target.sequence) || target.sequence < 1)) throw new Error("Invalid QQ message sequence");
+    if (target.scope === "group" && !beforeDispatch && /<\s*qqbot-at-everyone\b|@everyone|<\s*@all\s*>/i.test(content)) return { outcome: "failed", status: 0 };
+    if (signal?.aborted) return { outcome: "failed", status: 0 };
     let token: string;
     try {
       token = await this.getAccessToken(signal);
@@ -53,8 +122,16 @@ export class QQBotClient {
     if (target.quoteTo) body.message_reference = { message_id: target.quoteTo };
 
     try {
+      signal?.throwIfAborted();
+      if (beforeDispatch && beforeDispatch() !== true) return { outcome: "failed", status: 0 };
+      signal?.throwIfAborted();
+    } catch {
+      return { outcome: "failed", status: 0 };
+    }
+    try {
       const { response, payload } = await this.fetchWithTimeout(`${this.apiBase}${path}`, {
         method: "POST",
+        redirect: "manual",
         headers: {
           Authorization: `QQBot ${token}`,
           "Content-Type": "application/json",
@@ -62,13 +139,16 @@ export class QQBotClient {
         body: JSON.stringify(body),
       }, signal, async (response) => ({
         response,
-        payload: response.ok ? await response.json() as { id?: unknown } : undefined,
+        payload: response.ok ? await readBoundedJson(response) as { id?: unknown; ext_info?: { ref_idx?: unknown } } : undefined,
       }));
 
       if (!response.ok) return { outcome: "failed", status: response.status };
-      return typeof payload?.id === "string" && payload.id.length > 0
-        ? { outcome: "sent", messageId: payload.id }
-        : { outcome: "sent" };
+      const refIdx = payload?.ext_info?.ref_idx;
+      return {
+        outcome: "sent",
+        ...(typeof payload?.id === "string" && payload.id.length > 0 ? { messageId: payload.id } : {}),
+        ...(typeof refIdx === "string" && refIdx.length >= 1 && refIdx.length <= 256 ? { refIdx } : {}),
+      };
     } catch (error) {
       return { outcome: "unknown", reason: isTimeoutError(error) ? "timeout" : "transport" };
     }
@@ -84,6 +164,7 @@ export class QQBotClient {
     try {
       const result = await this.fetchWithTimeout(this.tokenUrl, {
         method: "POST",
+        redirect: "manual",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           appId: this.options.appId,
@@ -91,12 +172,13 @@ export class QQBotClient {
         }),
       }, signal, async (response) => ({
         response,
-        payload: response.ok ? await response.json() as QQAccessTokenResponse : undefined,
+        payload: response.ok ? await readBoundedJson(response, 16 * 1024) as QQAccessTokenResponse : undefined,
       }));
       response = result.response;
       payload = result.payload;
     } catch (error) {
-      throw new QQTokenError(0, error instanceof Error ? error.message : String(error));
+      if (isTimeoutError(error)) throw error;
+      throw new QQTokenError(0, "QQ token request failed");
     }
 
     if (!response.ok) {

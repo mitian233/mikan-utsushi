@@ -1,12 +1,14 @@
 import { hasDispatched, recordTurnFinish, recoverPlannedDeliveries, turnCompletion } from "./delivery-state";
 import type { ChatMessage } from "@mikan-utsushi/contracts";
 import { OpenAICompatibleClient, type PiCompletionClient } from "@mikan-utsushi/model-provider";
-import { QQBotClient } from "@mikan-utsushi/qqbot";
+import { messagePlaceholder, QQBotClient, type QQContextEvent } from "@mikan-utsushi/qqbot";
 import { Agent, type FiberRecoveryContext, type Schedule } from "agents";
 import { parseRuntimeConfig, type Env, type RuntimeConfig } from "../env";
 import { DEFAULT_CHARACTER_CARD } from "../prompts";
 import { buildInitialModelMessages, type ContextMessage } from "./context";
 import { initializeSchema } from "./schema";
+import { applyGroupState } from "./group-state";
+import { canAnnounceJoin, joinReminder, reminderMessages } from "./join-reminders";
 import { PiRuntime } from "./pi-runtime";
 import { MemoryToolRuntime } from "./tool-runtime";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
@@ -16,7 +18,7 @@ export function retryDelaySeconds(attemptCount:number):number|null {
 }
 interface MessageRow extends Record<string,string|number|null> {
   id:number; direction:"inbound"|"outbound"; status:ContextMessage["status"];
-  text:string|null; images_json:string; user_id:string|null; username:string|null;
+  text:string|null; images_json:string; qq_details_json:string|null; user_id:string|null; username:string|null;
   platform_message_id:string|null; reply_required:number; reply_to_message_id:string|null; quote_reference_id:string|null;
   platform_timestamp:number|null;
 }
@@ -54,20 +56,52 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
     await this.arrangeWork();
   }
 
+  private bindIdentity(input: ConversationIdentity): void {
+    const identity=this.agentIdentity();
+    if (identity.chatKind !== input.chatKind || identity.chatId !== input.chatId) throw new Error("Conversation identity mismatch");
+    const sql=this.ctx.storage.sql;
+    const existing=sql.exec<{chat_kind:string;chat_id:string}>("SELECT chat_kind,chat_id FROM qq_identity WHERE singleton=1").toArray()[0];
+    if (existing && (existing.chat_kind !== identity.chatKind || existing.chat_id !== identity.chatId)) throw new Error("Conversation identity mismatch");
+    sql.exec("INSERT OR IGNORE INTO qq_identity VALUES(1,2,?,?,?)",identity.chatKind,identity.chatId,Date.now());
+  }
+
+  // Only a new application in a group that opted in can enqueue a notification.
+  async receiveContextEvent(event: QQContextEvent): Promise<void> {
+    await this.lifecycle.start();
+    const needsWork = this.ctx.storage.transactionSync(() => {
+      this.bindIdentity(event);
+      const sql = this.ctx.storage.sql;
+      if (applyGroupState(sql, event)) return false;
+      const application = event.chatKind === "group" && event.summary.type === "GROUP_JOIN_REQUEST";
+      if (application) {
+        const receipt = sql.exec("INSERT OR IGNORE INTO qq_events(event_id,received_at) VALUES(?,?)",
+          `join-request:${event.eventId}`, Date.now());
+        // Redelivery can repair a failed wakeup, but never enqueue the application twice.
+        if (!receipt.rowsWritten) return true;
+      }
+      const inserted = sql.exec("INSERT OR IGNORE INTO qq_context_events(event_id,summary_json) VALUES(?,?)",
+        event.eventId, JSON.stringify(event.summary));
+      if (inserted.rowsWritten) sql.exec(`DELETE FROM qq_context_events WHERE rowid IN
+        (SELECT rowid FROM qq_context_events ORDER BY rowid DESC LIMIT -1 OFFSET 20)`);
+      if (!application || !canAnnounceJoin(sql)) return false;
+      const turn = sql.exec<{id:number}>("INSERT INTO qq_turns(status,created_at) VALUES('queued',?) RETURNING id", Date.now()).one();
+      sql.exec("INSERT INTO qq_join_reminder_turns(turn_id,auto_approved) VALUES(?,?)", turn.id, event.summary.auto_approved ? 1 : 0);
+      return true;
+    });
+    if (needsWork) await this.arrangeWork();
+  }
+
   async receiveMessage(message:ChatMessage):Promise<{accepted:true;duplicate:boolean}> {
     await this.lifecycle.start();
-    const identity=this.agentIdentity();
-    if (identity.chatKind !== message.chatKind || identity.chatId !== message.chatId) throw new Error("Conversation identity mismatch");
     const duplicate=this.ctx.storage.transactionSync(()=>{
       const sql=this.ctx.storage.sql;
-      const existing=sql.exec<{chat_kind:string;chat_id:string}>("SELECT chat_kind,chat_id FROM qq_identity WHERE singleton=1").toArray()[0];
-      if (existing && (existing.chat_kind !== identity.chatKind || existing.chat_id !== identity.chatId)) throw new Error("Conversation identity mismatch");
-      sql.exec("INSERT OR IGNORE INTO qq_identity VALUES(1,2,?,?,?)",identity.chatKind,identity.chatId,Date.now());
+      this.bindIdentity(message);
       const event=sql.exec("INSERT OR IGNORE INTO qq_events(event_id,received_at) VALUES(?,?)",message.eventId,Date.now());
       if (!event.rowsWritten) return true;
-      sql.exec(`INSERT INTO qq_messages(direction,event_id,platform_message_id,status,user_id,username,text,images_json,reply_required,reply_to_message_id,quote_reference_id,platform_timestamp,created_at)
-        VALUES('inbound',?,?,'pending',?,?,?,?,?,?,?,?,?)`,message.eventId,message.messageId,message.userId,message.username ?? null,message.text ?? null,
-        JSON.stringify(message.images ?? []),message.requiresReply ? 1 : 0,message.requiresReply ? message.messageId : message.replyToMessageId ?? null,message.quoteReferenceId ?? null,message.timestamp,Date.now());
+      sql.exec(`INSERT INTO qq_messages(direction,event_id,platform_message_id,status,user_id,username,text,images_json,qq_details_json,reply_required,reply_to_message_id,quote_reference_id,platform_timestamp,created_at)
+        VALUES('inbound',?,?,'pending',?,?,?,?,?,?,?,?,?,?)`,message.eventId,message.messageId,message.userId,message.username ?? null,message.text ?? null,
+        JSON.stringify(message.images ?? []),message.qqDetails ? JSON.stringify(message.qqDetails) : null,
+        message.requiresReply ? 1 : 0,message.requiresReply ? message.messageId : message.replyToMessageId ?? null,message.quoteReferenceId ?? null,message.timestamp,Date.now());
       return false;
     });
     // Failed scheduling leaves the durable event intact. Its redelivery repairs the wakeup.
@@ -158,6 +192,10 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
           this.settleTurn(turn,completed);
           continue;
         }
+        if (joinReminder(sql, turn.id) && !canAnnounceJoin(sql)) {
+          this.settleTurn(turn, this.ctx.storage.transactionSync(() => recordTurnFinish(sql, turn.id)));
+          continue;
+        }
         if (turn.status !== "active") {
           let config:RuntimeConfig;
           try {config=this.getRuntimeConfig();}
@@ -181,22 +219,34 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
   private claimAttempt(turn:TurnRow,config:RuntimeConfig):void {
     this.ctx.storage.transactionSync(()=>{
       const sql=this.ctx.storage.sql,now=Date.now();
+      const reminder = joinReminder(sql, turn.id);
       const rows=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE turn_id=? AND direction='inbound' ORDER BY batch_position",turn.id).toArray();
-      const history=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE status='visible' ORDER BY created_at DESC,id DESC LIMIT ?",config.contextMessageLimit).toArray().reverse();
+      const history=reminder ? [] : sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE status='visible' ORDER BY created_at DESC,id DESC LIMIT ?",config.contextMessageLimit).toArray().reverse();
       const speakerId = rows[0]?.user_id ?? null;
       const latestMemories = (scope: "group" | "user", ownerId: string) =>
         sql.exec<{scope: "group" | "user"; content: string}>(
           "SELECT scope_kind AS scope, content FROM qq_memories WHERE scope_kind=? AND owner_id=? ORDER BY updated_at DESC, id DESC LIMIT 3",
           scope, ownerId,
         ).toArray();
-      const preloadedMemories = latestMemories("group", "");
+      const preloadedMemories = reminder ? [] : latestMemories("group", "");
       if (speakerId !== null) preloadedMemories.push(...latestMemories("user", speakerId));
-      const snapshot = buildInitialModelMessages({
+      const snapshot = reminder ? reminderMessages(sql, reminder.auto_approved === 1) : buildInitialModelMessages({
         runtimeConfig: config,
         chatKind: this.agentIdentity().chatKind,
         characterCard: DEFAULT_CHARACTER_CARD,
         preloadedMemories,
-        turnMessages: rows.map(toContextMessage),
+        turnMessages: rows.map(row => {
+          const message = toContextMessage(row);
+          // Hint at the attachment without preloading a quoted thread or card into the prompt.
+          const details: ChatMessage["qqDetails"] = row.qq_details_json ? JSON.parse(row.qq_details_json) : undefined;
+          const hint = messagePlaceholder(details);
+          if (hint && message.text && !message.text.includes(hint) &&
+              (details?.msg_elements || details?.ark_data || details?.nudge || !message.images?.length)) {
+            message.text = `${hint} ${message.text}`;
+          }
+          if (!config.visionEnabled && !message.text && message.images?.length) message.text = "[图片]";
+          return message;
+        }),
         recentVisibleMessages: history.map(toContextMessage),
       });
       const reply=rows.find(row=>row.reply_required === 1) ?? (this.agentIdentity().chatKind === "c2c" ? rows[0] : undefined),attempt=turn.attempt_count+1;
@@ -221,11 +271,11 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       sql.exec("UPDATE qq_attempts SET settled_at=?,error_code=? WHERE turn_id=? AND attempt=? AND settled_at IS NULL",now,termination ? null : errorCode,turn.id,turn.attempt_count);
       if (termination) {
         sql.exec("UPDATE qq_turns SET status='completed',termination=?,retry_at=NULL,error_code=NULL,settled_at=? WHERE id=?",termination,now,turn.id);
-        sql.exec("UPDATE qq_messages SET status='visible' WHERE turn_id=? AND direction='inbound' AND status='batched'",turn.id);
+        sql.exec("UPDATE qq_messages SET status='visible',qq_details_json=NULL WHERE turn_id=? AND direction='inbound' AND status='batched'",turn.id);
       } else if (delay !== null) sql.exec("UPDATE qq_turns SET status='retry_wait',retry_at=?,error_code=? WHERE id=?",now+delay*1000,errorCode,turn.id);
       else {
         sql.exec("UPDATE qq_turns SET status='failed',retry_at=NULL,error_code=?,settled_at=? WHERE id=?",errorCode,now,turn.id);
-        sql.exec("UPDATE qq_messages SET status='failed' WHERE turn_id=? AND direction='inbound' AND status='batched'",turn.id);
+        sql.exec("UPDATE qq_messages SET status='failed',qq_details_json=NULL WHERE turn_id=? AND direction='inbound' AND status='batched'",turn.id);
       }
       if (!termination && this.env.TURN_DEBUG_ENABLED === "true" && turn.attempt_count > 0) sql.exec("INSERT INTO qq_turn_debug(turn_id,attempt,round,event,payload_json,created_at) VALUES(?,?,0,'turn_error',?,?)",turn.id,turn.attempt_count,JSON.stringify({code:errorCode}),now);
       if (termination || delay === null) this.cleanupVisibleMessages(turn.id);

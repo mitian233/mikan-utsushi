@@ -3,6 +3,9 @@ import { QQBotClient, type QQSendResult } from "@mikan-utsushi/qqbot";
 import type { ModelToolCall, ModelToolDefinition } from "@mikan-utsushi/model-provider";
 import { ExaSearchClient } from "@mikan-utsushi/web-tools";
 import { readWeb } from "@mikan-utsushi/web-tools";
+import { queryQQContext } from "./qq-context";
+import { canSendAnnouncement, containsMassMention, executeAdminAction, refreshPermissions, type QQContextClient } from "./group-admin";
+import { canAnnounceJoin, joinReminder } from "./join-reminders";
 import type { ToolExecutionContext, ToolExecutionResult, ToolRuntime } from "./runtime-types";
 
 export type MemoryScope = "group" | "user";
@@ -198,7 +201,7 @@ export interface WebToolRuntimeOptions {
   exaClient?: ExaSearchClient;
   readWebFn?: typeof readWeb;
   exaApiKey?: string;
-  qqClient?: Pick<QQBotClient, "sendText">;
+  qqClient?: Pick<QQBotClient, "sendText"> & QQContextClient;
   transactionSync?: <T>(closure: () => T) => T;
 }
 
@@ -253,7 +256,7 @@ const CONVERSATION_SEARCH_MAX_LIMIT = 30;
 
 const AUDIT_TOOL_NAMES: Record<string,true> = {
   memory_search:true, memory_write:true, memory_update:true, memory_delete:true,
-  conversation_search:true, search_web:true, read_web:true, send_message:true, finish_turn:true,
+  conversation_search:true, qq_context:true, search_web:true, read_web:true, send_message:true, finish_turn:true,
 };
 
 type AuditShape = Record<string, unknown>;
@@ -277,6 +280,7 @@ const AUDIT_ARGUMENT_KEYS: Record<string, readonly string[]> = {
   memory_update: ["id", "content"],
   memory_delete: ["id"],
   conversation_search: ["query", "before", "after", "limit"],
+  qq_context: ["action", "cursor", "member_openid", "message_index", "enabled"],
   search_web: ["query"],
   read_web: ["url"],
   send_message: ["content"],
@@ -391,7 +395,7 @@ function boundedAuditText(value: string): string {
 export class MemoryToolRuntime implements ToolRuntime {
   private readonly exaClient?: ExaSearchClient;
   private readonly readWebFn: typeof readWeb;
-  private readonly qqClient?: Pick<QQBotClient, "sendText">;
+  private readonly qqClient?: WebToolRuntimeOptions["qqClient"];
   private readonly transactionSync?: <T>(closure: () => T) => T;
   private readonly sending = new Set<string>();
 
@@ -429,6 +433,10 @@ export class MemoryToolRuntime implements ToolRuntime {
       if (completed) return {content:JSON.stringify({outcome:"finished"}),terminal:true,termination:completed.termination};
       const args = parseArguments(call);
       const name = call.function.name;
+      const reminder = joinReminder(this.sql, context.turnId);
+      if (reminder && name !== "send_message" && name !== "finish_turn") {
+        return { content: JSON.stringify({ error: "reminder_tool_unavailable" }) };
+      }
       if (name === "finish_turn") {
         if (Object.keys(args).length) throw new Error("finish_turn takes no arguments");
         if (this.sending.has(context.turnId)) throw new Error("QQ delivery is already in flight");
@@ -454,7 +462,11 @@ export class MemoryToolRuntime implements ToolRuntime {
             typeof value === "object" && value !== null && "error" in value ? "failed" : "completed",JSON.stringify(value),Date.now());
           return value;
         });
-      } else if (name === "send_message") result = await this.sendMessage(args,context);
+      } else if (name === "send_message") result = await this.sendMessage(args,context,!!reminder);
+      else if (name === "qq_context") {
+        result = await queryQQContext(this.sql, this.qqClient, args, context);
+        this.assertActive(context);
+      }
       else if (name === "memory_search") result = this.search(args,context);
       else if (name === "conversation_search") result = this.searchConversation(args);
       else if (name === "search_web") {
@@ -469,7 +481,7 @@ export class MemoryToolRuntime implements ToolRuntime {
     }
   }
 
-  private async sendMessage(args: Record<string,unknown>, context: ToolExecutionContext): Promise<SendMessageResult> {
+  private async sendMessage(args: Record<string,unknown>, context: ToolExecutionContext, reminder: boolean): Promise<SendMessageResult> {
     const content = requiredString(args,"content");
     if (Array.from(content).length > 200) throw new Error("content must not exceed 200 characters");
     if (Object.keys(args).some(key => key !== "content")) throw new Error("send_message accepts only content");
@@ -484,12 +496,26 @@ export class MemoryToolRuntime implements ToolRuntime {
       if (existing.status === "sent") return {outcome:"sent",...(existing.platform_message_id ? {messageId:existing.platform_message_id} : {})};
       return {outcome:"failed",status:Number(existing.error_code?.replace("status:","") ?? 0)};
     }
+    const massMention = context.chatKind === "group" && containsMassMention(content);
+    if (massMention) {
+      if (reminder) return { error: "qq_permission_denied", next: "finish_turn" };
+      const preview = await executeAdminAction(this.sql, this.qqClient, "at_all_members", context);
+      this.assertActive(context);
+      if (preview.content !== content || !canSendAnnouncement(this.sql, context)) {
+        return { error: typeof preview.error === "string" ? preview.error : "qq_announcement_mismatch", next: "finish_turn" };
+      }
+    }
     const sequence = this.sql.exec<{n:number}>("SELECT COALESCE(MAX(sequence),0)+1 AS n FROM qq_deliveries WHERE turn_id=?",context.turnId).toArray()[0]!.n;
+    if (reminder && (sequence > 1 || !canAnnounceJoin(this.sql))) {
+      this.transaction(() => recordTurnFinish(this.sql, context.turnId));
+      return { error: "reminder_unavailable", next: "finish_turn" };
+    }
     if (sequence > MAX_MESSAGES_PER_TURN) return {error:"message_limit",next:"finish_turn"};
     if (!this.qqClient) throw new Error("send_message is unavailable");
     this.transaction(() => {
       this.assertActive(context);
       if (turnCompletion(this.sql,context.turnId)) throw new Error("Turn is already finished");
+      if (massMention) this.sql.exec("INSERT INTO qq_admin_effects(turn_id,action) VALUES(?,'at_all_members')",context.turnId);
       this.sql.exec(`INSERT INTO qq_deliveries(turn_id,sequence,action,status,tool_task_id,payload_hash,content,reply_to_message_id,quote_reference_id,send_attempts,created_at,updated_at)
         VALUES(?,?,'send','planned',?,?,?,?,?,1,?,?)`,context.turnId,sequence,context.toolTaskId,payloadHash,content,
         context.requiredReplyToMessageId ?? null,context.requiredQuoteReferenceId ?? null,Date.now(),Date.now());
@@ -499,21 +525,23 @@ export class MemoryToolRuntime implements ToolRuntime {
       let result: QQSendResult;
       try { result = await this.qqClient.sendText({scope:context.chatKind!,targetId:context.chatId!,sequence,
         ...(context.requiredReplyToMessageId ? {replyTo:context.requiredReplyToMessageId} : {}),
-        ...(context.requiredQuoteReferenceId ? {quoteTo:context.requiredQuoteReferenceId} : {})},content,context.signal); }
+        ...(context.requiredQuoteReferenceId ? {quoteTo:context.requiredQuoteReferenceId} : {})},content,context.signal,
+        massMention ? () => canSendAnnouncement(this.sql, context) : undefined); }
       catch { result = {outcome:"unknown",reason:context.signal.aborted ? "timeout" : "transport"}; }
       this.transaction(() => {
         const now = Date.now();
         if (result.outcome === "sent") {
           this.sql.exec("UPDATE qq_deliveries SET status='sent',platform_message_id=?,content=NULL,updated_at=? WHERE turn_id=? AND sequence=?",result.messageId ?? null,now,context.turnId,sequence);
-          this.sql.exec(`INSERT OR IGNORE INTO qq_messages(direction,delivery_turn_id,delivery_sequence,platform_message_id,turn_id,status,text,reply_to_message_id,quote_reference_id,created_at)
-            VALUES('outbound',?,?,?,?,'visible',?,?,?,?)`,context.turnId,sequence,result.messageId ?? `delivery:${context.turnId}:${sequence}`,context.turnId,content,
-            context.requiredReplyToMessageId ?? null,context.requiredQuoteReferenceId ?? null,now);
+          this.sql.exec(`INSERT OR IGNORE INTO qq_messages(direction,delivery_turn_id,delivery_sequence,platform_message_id,turn_id,status,text,reply_to_message_id,quote_reference_id,own_ref_idx,created_at)
+            VALUES('outbound',?,?,?,?,'visible',?,?,?,?,?)`,context.turnId,sequence,result.messageId ?? `delivery:${context.turnId}:${sequence}`,context.turnId,content,
+            context.requiredReplyToMessageId ?? null,context.requiredQuoteReferenceId ?? null,result.refIdx ?? null,now);
         } else {
           this.sql.exec("UPDATE qq_deliveries SET status=?,content=NULL,error_code=?,updated_at=? WHERE turn_id=? AND sequence=?",
             result.outcome === "unknown" ? "outcome_unknown" : "failed",result.outcome === "unknown" ? result.reason : `status:${result.status}`,now,context.turnId,sequence);
-          if (result.outcome === "unknown") recordTurnFinish(this.sql,context.turnId);
         }
+        if (reminder || result.outcome === "unknown") recordTurnFinish(this.sql,context.turnId);
       });
+      if (massMention && result.outcome === "failed" && result.status > 0) await refreshPermissions(this.sql, this.qqClient, context);
       return result;
     } finally { this.sending.delete(context.turnId); }
   }

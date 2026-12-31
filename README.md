@@ -70,7 +70,7 @@ EXA_API_KEY
 以芹泽朝日为例。当前所有群聊和私聊共用一张默认角色卡。只需要更换身份和说话方式时，完成第 1、3 步即可。需要让机器人回忆新角色的原作剧情时，同时完成第 2 步。
 
 1. **更换角色卡。** 在 [character-card.ts](apps/worker/src/prompts/character-card.ts) 中复制 `MORINO_RINZE_CARD`，命名为 `SERIZAWA_ASAHI_CARD`。将 `name` 改为「芹泽朝日」，重写 `corePersona`（身份、组合、性格）、`voiceAnchor`（每轮使用的语气提示）、`exampleDialogue`（中日文对话示例）和 `loreEntries`（关键词触发的人物关系与经历）。将文件末尾改为 `export const DEFAULT_CHARACTER_CARD = SERIZAWA_ASAHI_CARD;`。如果暂时只用角色卡，请在 QQ Worker 的本地和线上配置中移除旧的 `STORY_MCP_URL`，避免调用凛世的语料。
-2. **为新角色重建剧情和语气示例。** 当前构建脚本按凛世筛选，需要针对新角色修改以下位置。沿用[语料构建步骤](#从原始数据重建凛世语料)，使用独立的输出目录和上传进度文件。
+2. **为新角色重建剧情和语气示例。** 当前构建脚本按凛世筛选，需要针对新角色修改以下位置。沿用[语料构建步骤](#从原始数据重建角色语料)，使用独立的输出目录和上传进度文件。
    - 在 [build_rinze.py](scripts/build_rinze.py) 的 `load_rinze_profile` 中按上游 `data/profile.csv` 修改匹配条件和返回的档案信息。朝日的 ID 为 `17`，`nameKana` 为 `Serizawa Asahi`。在 `classify_episode` 和 `parse_episode_csv` 两处使用上游目录名 `芹沢あさひ`。
    - 在 `IDOL_NAME_ZH` 中补上 `"あさひ": "芹泽朝日"`，保留其他人物的姓名映射。按 CSV 中的说话人调整 `classify_speaker`、便签和排除名单，区分本人、合说与「あさひの同級生」等其他人物。在 `extract_style_pairs` 中将排除自身的姓名改为「芹泽朝日」。
    - 在 [ingest_rinze.py](scripts/ingest_rinze.py) 中把语气样本的说话人前缀 `凛世：` 改为 `朝日：`。可沿用 `rinze_solo`、`rinze_speaks` 等内部字段和输出文件名，构建、切块与检索代码会按这些名称读取数据。
@@ -81,24 +81,13 @@ EXA_API_KEY
 
 按[生产部署清单](docs/deployment.md#0-前置条件)准备 Cloudflare、QQ 应用和模型凭据，配置模型地址与名称，部署 `apps/worker`，再到 QQ 开放平台[按功能订阅事件](docs/deployment.md#按功能选择-qq-事件)。仅使用基础聊天时可跳过下方语料步骤。
 
-### 从原始数据重建凛世语料
+### 从原始数据重建角色语料
 
-数据来自 [ShinyGroup/SCTranslationData](https://github.com/ShinyGroup/SCTranslationData)。以下命令固定到本次使用的上游版本。从本项目根目录执行，使用 macOS 或 Linux、Git、Python 3.10+ 和支持 FTS5 的 SQLite。脚本只用 Python 标准库。
+语料包括角色参与的剧情和用于模仿说话方式的对话示例。构建脚本按角色筛选原始数据。使用默认角色可直接构建，换角色时请按[更换角色说明](#更换为偶像大师-闪耀色彩的其他角色)第 2 步调整筛选条件。每个角色使用独立的目录，避免覆盖已有语料和上传进度。
 
-```bash
-RINZE_DIR="$(mktemp -d)"
-echo "$RINZE_DIR"
-git init -q "$RINZE_DIR/SCTranslationData"
-git -C "$RINZE_DIR/SCTranslationData" fetch --depth=1 https://github.com/ShinyGroup/SCTranslationData.git c5e46ddd7323bc2a84545de164c266bb107580bf
-git -C "$RINZE_DIR/SCTranslationData" checkout --detach FETCH_HEAD
-python3 -B scripts/build_rinze.py --source "$RINZE_DIR/SCTranslationData" --output "$RINZE_DIR/output"
-python3 -B scripts/ingest_rinze.py "$RINZE_DIR/output/rinze_rag.db" --output "$RINZE_DIR/export"
-python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json"
-```
-
-构建脚本读取上游 `data/story/`、`data/comm-story.csv`、`data/name.csv` 和 `data/profile.csv`，在 `output/` 生成同一批次的 `rinze_rag.db` 与 `rinze_episodes.jsonl`。已有上游副本时可直接将 `--source` 指向其根目录。换用其他版本或有本地修改时，统计结果可能变化。
-
-本次基准为 381 篇剧情、3,438 条语气样本。切块和筛选后应得到 1,199 个剧情片段和 1,935 条语气示例。最后一条命令只在本地校验，成功时显示 `verified_records: 3134`。原始数据和生成文件均放在本项目之外。临时目录可能被系统清理，长期使用时请将 `RINZE_DIR` 改为仓库外的专用目录。
+1. **准备原始数据。** 使用 [ShinyGroup/SCTranslationData](https://github.com/ShinyGroup/SCTranslationData) 的翻译数据。已有本地副本时，将 `--source` 指向仓库根目录即可。
+2. **构建并导出。** 按[语料构建命令](docs/deployment.md#从原始翻译构建语料)生成剧情数据库和对话文件，再将剧情切成片段、筛选语气示例，结果保存在 `export/` 目录。
+3. **核对数量。** 最后一条命令只校验本地文件。记下输出的 `verified_records`，上传后与云端索引的记录数核对。不同角色和数据版本的记录数会有差异。
 
 ### 部署 Story MCP 并接入 QQ
 

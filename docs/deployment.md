@@ -8,25 +8,25 @@
 
 ## 独立 Story MCP
 
-需要让机器人查阅凛世的剧情和语气示例时，完成下方第 0、1 节后按本节操作。仅部署 QQ 聊天可跳过本节。所有命令都从本项目根目录执行。
+需要让机器人查阅角色的剧情和语气示例时，完成下方第 0、1 节后按本节操作。仅部署 QQ 聊天可跳过本节。所有命令都从本项目根目录执行。
 
 ### 从原始翻译构建语料
 
 准备 Git、Python 3.10+ 和支持 FTS5 的 SQLite。脚本只用 Python 标准库，上传脚本依赖 `fcntl`，请使用 macOS、Linux 或 WSL。将原始数据、导出文件和上传进度都放在 Git 仓库外。
 
-如果已按 [README](../README.md#从原始数据重建凛世语料) 校验语料，保留原来的 `RINZE_DIR`，直接继续「创建索引并上传」。长期维护时建议把 `export/` 和后续生成的 `upload-state.json` 一起存放在持久目录中。
+如果已完成[角色语料重建](../README.md#从原始数据重建角色语料)，保留原来的 `CORPUS_DIR`，直接继续「创建索引并上传」。长期维护时建议把 `export/` 和后续生成的 `upload-state.json` 一起存放在持久目录中。
 
-以下命令从 [ShinyGroup/SCTranslationData](https://github.com/ShinyGroup/SCTranslationData) 下载指定版本的翻译数据，适用于首次构建。已有对应版本的副本时可直接调整 `--source`。
+以下命令从 [ShinyGroup/SCTranslationData](https://github.com/ShinyGroup/SCTranslationData) 下载指定版本的翻译数据，适用于首次构建。更换角色时请为 `CORPUS_DIR` 指定新的目录。已有对应版本的副本时可直接调整 `--source`。
 
 ```sh
-RINZE_DIR="$HOME/.local/share/mikan-utsushi/rinze"
-mkdir -p "$RINZE_DIR"
-git init -q "$RINZE_DIR/SCTranslationData"
-git -C "$RINZE_DIR/SCTranslationData" fetch --depth=1 https://github.com/ShinyGroup/SCTranslationData.git c5e46ddd7323bc2a84545de164c266bb107580bf
-git -C "$RINZE_DIR/SCTranslationData" checkout --detach FETCH_HEAD
-python3 -B scripts/build_rinze.py --source "$RINZE_DIR/SCTranslationData" --output "$RINZE_DIR/output"
-python3 -B scripts/ingest_rinze.py "$RINZE_DIR/output/rinze_rag.db" --output "$RINZE_DIR/export"
-python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json"
+CORPUS_DIR="$HOME/.local/share/mikan-utsushi/default-character"
+mkdir -p "$CORPUS_DIR"
+git init -q "$CORPUS_DIR/SCTranslationData"
+git -C "$CORPUS_DIR/SCTranslationData" fetch --depth=1 https://github.com/ShinyGroup/SCTranslationData.git c5e46ddd7323bc2a84545de164c266bb107580bf
+git -C "$CORPUS_DIR/SCTranslationData" checkout --detach FETCH_HEAD
+python3 -B scripts/build_rinze.py --source "$CORPUS_DIR/SCTranslationData" --output "$CORPUS_DIR/output"
+python3 -B scripts/ingest_rinze.py "$CORPUS_DIR/output/rinze_rag.db" --output "$CORPUS_DIR/export"
+python3 -B scripts/upload_rinze.py "$CORPUS_DIR/export/manifest.json"
 ```
 
 `ingest_rinze.py` 会同时读取同一次构建的 `rinze_rag.db` 和相邻的 `rinze_episodes.jsonl`。最后一条命令只校验本地文件，记下输出的 `verified_records`，用于核对云端数量。
@@ -45,16 +45,16 @@ pnpm exec wrangler vectorize list-metadata-index mikan-story-rinze
 上传脚本通过环境变量读取 `RINZE_WORKERS_AI_TOKEN`（调用 Workers AI）和 `RINZE_VECTORIZE_TOKEN`（写入 Vectorize）。这两项由运行脚本的终端提供。加上 `--apply` 会消耗云端额度，默认先提交一批 16 条。
 
 ```sh
-python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json" \
-  --apply --index mikan-story-rinze --state "$RINZE_DIR/upload-state.json"
+python3 -B scripts/upload_rinze.py "$CORPUS_DIR/export/manifest.json" \
+  --apply --index mikan-story-rinze --state "$CORPUS_DIR/upload-state.json"
 pnpm exec wrangler vectorize info mikan-story-rinze
 ```
 
 新索引的 `vectorCount` 达到 16 后，使用同一进度文件上传剩余语料。中断后可重复执行。
 
 ```sh
-python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json" \
-  --apply --index mikan-story-rinze --state "$RINZE_DIR/upload-state.json" --max-batches 500
+python3 -B scripts/upload_rinze.py "$CORPUS_DIR/export/manifest.json" \
+  --apply --index mikan-story-rinze --state "$CORPUS_DIR/upload-state.json" --max-batches 500
 pnpm exec wrangler vectorize info mikan-story-rinze
 ```
 

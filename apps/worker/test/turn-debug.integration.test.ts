@@ -83,7 +83,7 @@ it('preloads only the latest three group and first-speaker memories in a mixed b
    '- [群记忆] memo-group-2','- [群记忆] memo-group-4','- [群记忆] memo-group-3',
    '- [当前成员记忆] memo-member-2','- [当前成员记忆] memo-member-4','- [当前成员记忆] memo-member-3',
   ].join('\n'));
-  expect(messages.at(-2)?.content).toContain('：second');
+  expect(messages.at(-2)?.content).toContain('[群聊] second');
   expect(row.payload_json).not.toMatch(/memo-other|memo-(group|member)-1/);
  });
 });

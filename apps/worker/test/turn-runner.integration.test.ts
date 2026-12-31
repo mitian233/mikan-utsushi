@@ -19,9 +19,9 @@ it('injects only recent visible history and binds member Memory to the immutable
   await agent.receiveMessage({...fixtureMessage('second'),userId:'another-member'});
   await agent.flushPending();await agent.runTurn({turnId:'2'});
   const userContents=inputs[0]!.filter(message=>message.role === 'user').map(message=>typeof message.content === 'string' ? message.content : JSON.stringify(message.content));
-  expect(userContents.some(content=>content.includes('：visible-2'))).toBe(true);
-  expect(userContents.some(content=>content.includes('：visible-1'))).toBe(false);
-  expect(userContents.some(content=>content.includes('：first'))).toBe(true);expect(userContents.some(content=>content.includes('：second'))).toBe(true);
+  expect(userContents.some(content=>content.split('\n').includes('visible-2'))).toBe(true);
+  expect(userContents.some(content=>content.includes('visible-1'))).toBe(false);
+  expect(userContents.some(content=>content.includes('[群聊] first'))).toBe(true);expect(userContents.some(content=>content.includes('[群聊] second'))).toBe(true);
   expect(sql.exec('SELECT scope_kind,owner_id,content FROM qq_memories').toArray()).toEqual([{scope_kind:'user',owner_id:'actual-member-openid',content:'remember speaker'}]);
  });
 });

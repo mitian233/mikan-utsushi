@@ -8,30 +8,84 @@
 
 ## 独立 Story MCP
 
-`apps/story-mcp` 提供 HTTPS Streamable HTTP 端点 `/mcp`，验证通过后再启用 QQ Agent 的调用配置。可直接运行独立测试和部署预演。
+需要让机器人查阅凛世的剧情和语气示例时，完成下方第 0、1 节后按本节操作。仅部署 QQ 聊天可跳过本节。所有命令都从本项目根目录执行。
+
+### 从原始翻译构建语料
+
+准备 Git、Python 3.10+ 和支持 FTS5 的 SQLite。脚本只用 Python 标准库，上传脚本依赖 `fcntl`，请使用 macOS、Linux 或 WSL。将原始数据、导出文件和上传进度都放在 Git 仓库外。
+
+如果已按 [README](../README.md#从原始数据重建凛世语料) 校验语料，保留原来的 `RINZE_DIR`，直接继续「创建索引并上传」。长期维护时建议把 `export/` 和后续生成的 `upload-state.json` 一起存放在持久目录中。
+
+以下命令从 [ShinyGroup/SCTranslationData](https://github.com/ShinyGroup/SCTranslationData) 下载指定版本的翻译数据，适用于首次构建。已有对应版本的副本时可直接调整 `--source`。
+
+```sh
+RINZE_DIR="$HOME/.local/share/mikan-utsushi/rinze"
+mkdir -p "$RINZE_DIR"
+git init -q "$RINZE_DIR/SCTranslationData"
+git -C "$RINZE_DIR/SCTranslationData" fetch --depth=1 https://github.com/ShinyGroup/SCTranslationData.git c5e46ddd7323bc2a84545de164c266bb107580bf
+git -C "$RINZE_DIR/SCTranslationData" checkout --detach FETCH_HEAD
+python3 -B scripts/build_rinze.py --source "$RINZE_DIR/SCTranslationData" --output "$RINZE_DIR/output"
+python3 -B scripts/ingest_rinze.py "$RINZE_DIR/output/rinze_rag.db" --output "$RINZE_DIR/export"
+python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json"
+```
+
+`ingest_rinze.py` 会同时读取同一次构建的 `rinze_rag.db` 和相邻的 `rinze_episodes.jsonl`。最后一条命令只校验本地文件，记下输出的 `verified_records`，用于核对云端数量。
+
+### 创建索引并上传
+
+确认有权使用这份语料，并将环境变量 `CLOUDFLARE_ACCOUNT_ID` 设为目标账号 ID。首次创建索引时执行以下命令。已有索引可跳过前三条，确认两个过滤字段均已生效后再上传。
+
+```sh
+pnpm exec wrangler vectorize create mikan-story-rinze --dimensions=1024 --metric=cosine
+pnpm exec wrangler vectorize create-metadata-index mikan-story-rinze --property-name=kind --type=string
+pnpm exec wrangler vectorize create-metadata-index mikan-story-rinze --property-name=category --type=string
+pnpm exec wrangler vectorize list-metadata-index mikan-story-rinze
+```
+
+上传脚本通过环境变量读取 `RINZE_WORKERS_AI_TOKEN`（调用 Workers AI）和 `RINZE_VECTORIZE_TOKEN`（写入 Vectorize）。这两项由运行脚本的终端提供。加上 `--apply` 会消耗云端额度，默认先提交一批 16 条。
+
+```sh
+python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json" \
+  --apply --index mikan-story-rinze --state "$RINZE_DIR/upload-state.json"
+pnpm exec wrangler vectorize info mikan-story-rinze
+```
+
+新索引的 `vectorCount` 达到 16 后，使用同一进度文件上传剩余语料。中断后可重复执行。
+
+```sh
+python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json" \
+  --apply --index mikan-story-rinze --state "$RINZE_DIR/upload-state.json" --max-batches 500
+pnpm exec wrangler vectorize info mikan-story-rinze
+```
+
+`remaining` 为 0 表示所有批次均已提交。等待新索引的 `vectorCount` 与本地 `verified_records` 一致。以后更新语料时，脚本会跳过内容相同的记录，已从源数据中移除的记录需根据 `obsolete_ids_in_state` 另行清理。
+
+### 部署服务并连接 QQ
+
+为两个 Worker 准备同一个随机令牌，通过 `secret put` 的交互提示输入。Story MCP 缺少令牌时会拒绝访问。
 
 ```sh
 pnpm --filter @mikan-utsushi/story-mcp test
 pnpm --filter @mikan-utsushi/story-mcp exec wrangler deploy --dry-run
+pnpm --filter @mikan-utsushi/story-mcp exec wrangler deploy
+pnpm --filter @mikan-utsushi/story-mcp exec wrangler secret put MCP_AUTH_TOKEN
 ```
 
-从本地数据库生成语料清单，并在联网前完成校验。导出目录必须在仓库外，包含剧情和语气资料。
+在部署输出的 HTTPS 地址后追加 `/mcp`。用支持 Streamable HTTP 的 MCP 客户端连接该地址，验证以下结果。
+
+- 缺少 Bearer 令牌时，服务返回 HTTP 401。
+- 携带正确令牌时，`tools/list` 列出 `recall_story` 和 `recall_style_examples`。
+- 分别用 `{"query":"少女漫画"}` 和 `{"query":"演出后的感谢"}` 调用这两个工具，检查返回的剧情片段和语气示例。
+
+完成第 3 节时，在主 Worker 的 `vars` 中加入 `STORY_MCP_URL`，值为刚验证过的完整 HTTPS 地址。回到仓库根目录，执行以下命令并输入同一令牌。
 
 ```sh
-python3 -B scripts/ingest_rinze.py /path/to/rinze_rag.db --output /private/path/rinze-export
-python3 -B scripts/upload_rinze.py /private/path/rinze-export/manifest.json
+pnpm --filter @mikan-utsushi/worker exec wrangler secret put STORY_MCP_TOKEN
 ```
 
-获准使用云端和语料后创建 `mikan-story-rinze` 索引，维度 1024，距离 cosine，并建立字符串过滤索引 `kind` 与 `category`。通过环境提供 `CLOUDFLARE_ACCOUNT_ID`、`RINZE_WORKERS_AI_TOKEN` 和 `RINZE_VECTORIZE_TOKEN`。以下命令默认处理一批 16 条。确认小批查询可见后，可用 `--max-batches` 继续上传。同一状态文件记录已经接受的批次，资源和过期向量由操作方管理。
+按第 4 节发布主 Worker，核对原有会话数据库绑定及迁移版本。若仅在云端设置了 `STORY_MCP_URL`，后续部署请使用 `pnpm exec wrangler deploy --keep-vars` 保留该变量。可在 QQ 中询问凛世的过往经历，并在 `qq_tool_audit` 中检查是否调用了 `recall_story`。
 
-```sh
-python3 -B scripts/upload_rinze.py /private/path/rinze-export/manifest.json \
-  --apply --index mikan-story-rinze --state /private/path/rinze-export/upload-state.json
-```
-
-Story Worker 已启用 workers.dev 域名，预览域名关闭。HTTPS 入口为 `https://mikan-story-mcp.mitian233.workers.dev/mcp`，每次请求需提供 Story Worker 的 Secret `MCP_AUTH_TOKEN`。先用 MCP 客户端独立验证鉴权、`tools/list` 和两项检索，再在主 Worker 配置 `STORY_MCP_URL`（完整 `https://…/mcp` 地址）和同值 Secret `STORY_MCP_TOKEN`。缺少配置时 QQ 聊天仍可照常运行。主 Worker 上线前核对已执行的数据库迁移版本。
-
-当前生产 QQ Worker 已启用上述配置。后续上传版本时使用 `--keep-vars` 保留线上配置，或在部署配置中显式提供同一个 `STORY_MCP_URL`。本次发布保留了 `v9` 的会话数据库绑定。
+本项目首次接入的生产地址为 `https://mikan-story-mcp.mitian233.workers.dev/mcp`，当时 QQ Worker 保留了 `v9` 的会话数据库绑定。自行部署时使用自己账号下的地址和迁移版本。
 
 ## 0. 前置条件
 

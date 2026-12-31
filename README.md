@@ -10,6 +10,7 @@ Cloudflare Workers + Agents + Pi Durable QQ 群聊/C2C 聊天伙伴运行时。�
 - Pi Harness 持久保存模型 generation、工具 task 和 submission；通过项目 adapter 调用 OpenAI-compatible Chat Completions。
 - `send_message({content})` 发送后继续执行，用独立的 `finish_turn({})` 结束回合；每轮最多三个发送名额，逐条持久化序号与收据。普通 assistant 文本不发送并触发纠正；发送/结束与其他工具混合的响应整轮拒绝。
 - 支持 vision 图片输入、隔离 Memory、Exa `search_web` 和受限 direct-fetch `read_web`。
+- 群聊和私聊可选用 Story MCP，通过 `recall_story` 回忆凛世的剧情，通过 `recall_style_examples` 参考说话方式。
 - `qq_context({})` 列出当前会话可用的操作，也能直接用 `qq_context({"action":"group_announcements"})` 查群公告，或在私聊用 `qq_context({"action":"user_info"})` 查好友资料。
 - 群推送开关、角色、权限等变更只更新本群状态，不写入聊天记录或调用模型。入群申请提醒默认关闭。群主或管理员可以在群里对机器人说「开启入群申请提醒」或「关闭入群申请提醒」。开启后由机器人逐条决定是否提醒和怎么说。所需推送见[按功能选择 QQ 事件](docs/deployment.md#按功能选择-qq-事件)。
 - 群主或管理员可 @ 机器人禁言、解禁、移除成员、撤回引用的消息、审批入群申请、移出黑名单或通知全体成员。机器人按本群已保存的身份和授权执行。详见[群管理指令](docs/deployment.md#群管理指令)。
@@ -22,6 +23,8 @@ Pi 依赖固定为 `@earendil-works/pi-durable`、`pi-ai`、`pi-schema`、`chord
 
 ```text
 apps/worker/             Cloudflare Worker 与 GroupChatAgent
+apps/story-mcp/          独立部署的剧情与语气检索服务
+scripts/                 从上游 CSV 构建、切块、校验和上传凛世语料
 packages/contracts/      平台无关的消息与模型类型
 packages/qqbot/          QQ API、Token、Webhook 验签、消息与通知、资料查询和纯文本发送
 packages/web-tools/      Exa 搜索与受限网页读取
@@ -53,6 +56,40 @@ EXA_API_KEY
 ```
 
 模型 URL、模型名、vision 开关、上下文和 retention 使用环境变量；完整配置见 `apps/worker/src/env.ts`。部署时使用 Wrangler Secret，不提供 dashboard 或在线提示词设置。人格与聊天行为来自源代码 `apps/worker/src/prompts/system-prompt.md`，修改后重新部署。
+
+## 部署 QQ 机器人
+
+按[生产部署清单](docs/deployment.md#0-前置条件)准备 Cloudflare、QQ 应用和模型凭据，配置模型地址与名称，部署 `apps/worker`，再到 QQ 开放平台[按功能订阅事件](docs/deployment.md#按功能选择-qq-事件)。仅使用基础聊天时可跳过下方语料步骤。
+
+### 从原始数据重建凛世语料
+
+数据来自 [ShinyGroup/SCTranslationData](https://github.com/ShinyGroup/SCTranslationData)。以下命令固定到本次使用的上游版本。从本项目根目录执行，使用 macOS 或 Linux、Git、Python 3.10+ 和支持 FTS5 的 SQLite。脚本只用 Python 标准库。
+
+```bash
+RINZE_DIR="$(mktemp -d)"
+echo "$RINZE_DIR"
+git init -q "$RINZE_DIR/SCTranslationData"
+git -C "$RINZE_DIR/SCTranslationData" fetch --depth=1 https://github.com/ShinyGroup/SCTranslationData.git c5e46ddd7323bc2a84545de164c266bb107580bf
+git -C "$RINZE_DIR/SCTranslationData" checkout --detach FETCH_HEAD
+python3 -B scripts/build_rinze.py --source "$RINZE_DIR/SCTranslationData" --output "$RINZE_DIR/output"
+python3 -B scripts/ingest_rinze.py "$RINZE_DIR/output/rinze_rag.db" --output "$RINZE_DIR/export"
+python3 -B scripts/upload_rinze.py "$RINZE_DIR/export/manifest.json"
+```
+
+构建脚本读取上游 `data/story/`、`data/comm-story.csv`、`data/name.csv` 和 `data/profile.csv`，在 `output/` 生成同一批次的 `rinze_rag.db` 与 `rinze_episodes.jsonl`。已有上游副本时可直接将 `--source` 指向其根目录。换用其他版本或有本地修改时，统计结果可能变化。
+
+本次基准为 381 篇剧情、3,438 条语气样本。切块和筛选后应得到 1,199 个剧情片段和 1,935 条语气示例。最后一条命令只在本地校验，成功时显示 `verified_records: 3134`。原始数据和生成文件均放在本项目之外。临时目录可能被系统清理，长期使用时请将 `RINZE_DIR` 改为仓库外的专用目录。
+
+### 部署 Story MCP 并接入 QQ
+
+安装项目依赖后，可在根目录预演两个服务的部署。
+
+```bash
+pnpm --filter @mikan-utsushi/story-mcp exec wrangler deploy --dry-run
+pnpm --filter @mikan-utsushi/worker exec wrangler deploy --dry-run
+```
+
+正式发布请依照[独立 Story MCP 部署步骤](docs/deployment.md#独立-story-mcp)创建索引、上传语料并部署检索服务。验证两项检索后，将服务的 HTTPS 地址（含 `/mcp`）填入 QQ Worker 的 `STORY_MCP_URL`，将服务的 `MCP_AUTH_TOKEN` 同值写入 QQ Worker 的 Secret `STORY_MCP_TOKEN`，再部署 QQ Worker。上线后机器人直接查询云端索引。
 
 ## 安全边界
 

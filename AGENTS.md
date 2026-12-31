@@ -10,6 +10,7 @@
 
 - Agent ID 固定为 `qq:group:{group_openid}` 和 `qq:c2c:{user_openid}`，不得跨群或跨群/C2C 合并身份。
 - 每个 Agent 使用自己的 SQLite 状态；不得引入 D1、R2、Workers Queues、Redis、Postgres 或向量数据库，除非重新修改架构决策。
+- 独立 Story MCP 可使用 Vectorize 存储经授权的角色剧情与语气资料。主 Worker 仅发起只读检索，共享索引禁止存放 QQ 聊天、用户标识、记忆和群状态。
 - Worker 必须启用当前 Node.js compatibility；实际 SDK 必须在 Workers runtime 中验证，不能只在 Node 环境验证。
 - 模型只支持 OpenAI-compatible Chat Completions。官方 `openai` SDK 可以使用，但必须封装在 `packages/model-provider` 的项目 adapter 内；完整 URL 无法由 SDK 无损表达时回退 direct `fetch`。
 - Exa 继续使用 direct `fetch`，不得接入 Exa SDK。

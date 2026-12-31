@@ -7,6 +7,7 @@ import { queryQQContext } from "./qq-context";
 import { canSendAnnouncement, containsMassMention, executeAdminAction, refreshPermissions, type QQContextClient } from "./group-admin";
 import { canAnnounceJoin, joinReminder } from "./join-reminders";
 import type { ToolExecutionContext, ToolExecutionResult, ToolRuntime } from "./runtime-types";
+import { isStoryTool, parseStoryArguments, type StoryToolCaller, type StoryToolName } from "./story-tools";
 
 export type MemoryScope = "group" | "user";
 
@@ -198,6 +199,7 @@ export const WEB_TOOL_DEFINITIONS: ModelToolDefinition[] = [
 ];
 
 export interface WebToolRuntimeOptions {
+  storyMcp?: StoryToolCaller;
   exaClient?: ExaSearchClient;
   readWebFn?: typeof readWeb;
   exaApiKey?: string;
@@ -257,6 +259,7 @@ const CONVERSATION_SEARCH_MAX_LIMIT = 30;
 const AUDIT_TOOL_NAMES: Record<string,true> = {
   memory_search:true, memory_write:true, memory_update:true, memory_delete:true,
   conversation_search:true, qq_context:true, search_web:true, read_web:true, send_message:true, finish_turn:true,
+  recall_story: true, recall_style_examples: true,
 };
 
 type AuditShape = Record<string, unknown>;
@@ -283,6 +286,8 @@ const AUDIT_ARGUMENT_KEYS: Record<string, readonly string[]> = {
   qq_context: ["action", "cursor", "member_openid", "message_index", "enabled"],
   search_web: ["query"],
   read_web: ["url"],
+  recall_story: ["query", "category", "limit"],
+  recall_style_examples: ["query", "interlocutor", "limit"],
   send_message: ["content"],
   finish_turn: [],
 };
@@ -393,6 +398,7 @@ function boundedAuditText(value: string): string {
 }
 
 export class MemoryToolRuntime implements ToolRuntime {
+  private readonly storyMcp?: StoryToolCaller;
   private readonly exaClient?: ExaSearchClient;
   private readonly readWebFn: typeof readWeb;
   private readonly qqClient?: WebToolRuntimeOptions["qqClient"];
@@ -400,10 +406,32 @@ export class MemoryToolRuntime implements ToolRuntime {
   private readonly sending = new Set<string>();
 
   constructor(private readonly sql: SqlStorage, options: WebToolRuntimeOptions = {}) {
+    this.storyMcp = options.storyMcp;
     this.exaClient = options.exaClient ?? (options.exaApiKey ? new ExaSearchClient({ apiKey: options.exaApiKey }) : undefined);
     this.readWebFn = options.readWebFn ?? readWeb;
     this.qqClient = options.qqClient;
     this.transactionSync = options.transactionSync;
+  }
+
+  get storyEnabled(): boolean {
+    return this.storyMcp !== undefined;
+  }
+
+  private async recallStory(name: StoryToolName, args: Record<string, unknown>, context: ToolExecutionContext): Promise<unknown> {
+    if (!this.storyMcp) return { error: "story_unavailable" };
+    const checked = parseStoryArguments(name, args);
+    if (!checked) return { error: "invalid_story_arguments" };
+    const remaining = context.deadlineAt - Date.now();
+    if (remaining <= 0) return { error: "story_unavailable" };
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(Math.min(4_500, remaining))]);
+    try {
+      const text = await this.storyMcp(name, checked, signal);
+      signal.throwIfAborted();
+      this.assertActive(context);
+      return { reference: Array.from(text).slice(0, 2_200).join("") };
+    } catch {
+      return { error: "story_unavailable" };
+    }
   }
 
   private transaction<T>(fn: () => T): T {
@@ -463,6 +491,7 @@ export class MemoryToolRuntime implements ToolRuntime {
           return value;
         });
       } else if (name === "send_message") result = await this.sendMessage(args,context,!!reminder);
+      else if (isStoryTool(name)) result = await this.recallStory(name, args, context);
       else if (name === "qq_context") {
         result = await queryQQContext(this.sql, this.qqClient, args, context);
         this.assertActive(context);

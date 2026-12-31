@@ -79,6 +79,8 @@ Memory 范围只有：
 
 模型主动决定何时管理 Memory。系统不自动保存每句话，不使用向量数据库、Embedding 或后台总结任务。搜索采用普通 SQLite 关键词匹配；空查询返回最近更新内容。
 
+原作剧情和表达示例可通过独立 Story MCP 按需查询。服务只读取经授权的角色资料。用户实际经历仍由当前会话的历史和记忆提供，检索异常时对话可以继续。
+
 ## 互联网能力
 
 `search_web` 使用项目自有 direct Worker `fetch` 调用 Exa Search API，密钥由 `EXA_API_KEY` 提供；不接入 Exa SDK，以保留取消和超时控制。

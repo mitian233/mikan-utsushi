@@ -11,6 +11,8 @@ import { applyGroupState } from "./group-state";
 import { canAnnounceJoin, joinReminder, reminderMessages } from "./join-reminders";
 import { PiRuntime } from "./pi-runtime";
 import { MemoryToolRuntime } from "./tool-runtime";
+import { parseStoryMcpConfig } from "./story-tools";
+import { createStoryMcpCaller } from "./story-mcp";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
 
 export function retryDelaySeconds(attemptCount:number):number|null {
@@ -313,7 +315,13 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
   }
   protected createToolRuntime(config?:RuntimeConfig):ToolRuntime {
     if (config && !this.qqClient) this.qqClient=new QQBotClient({appId:config.qqAppId,appSecret:config.qqAppSecret,apiBase:config.qqApiBase,tokenUrl:config.qqTokenUrl});
-    return new MemoryToolRuntime(this.ctx.storage.sql,{exaApiKey:config?.exaApiKey,qqClient:this.qqClient,transactionSync:fn=>this.ctx.storage.transactionSync(fn)});
+    const story = parseStoryMcpConfig(this.env.STORY_MCP_URL, this.env.STORY_MCP_TOKEN);
+    return new MemoryToolRuntime(this.ctx.storage.sql, {
+      exaApiKey: config?.exaApiKey,
+      qqClient: this.qqClient,
+      storyMcp: story && createStoryMcpCaller(story),
+      transactionSync: fn => this.ctx.storage.transactionSync(fn),
+    });
   }
 
   private cleanupVisibleMessages(turnId:number):void {

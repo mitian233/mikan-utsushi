@@ -17,6 +17,7 @@
     "@mikan-utsushi/model-provider": "workspace:*",
     "@mikan-utsushi/qqbot": "workspace:*",
     "@mikan-utsushi/web-tools": "workspace:*",
+    "@modelcontextprotocol/client": "2.6.0",
     "agents": "0.38.1"
   }
 }

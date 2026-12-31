@@ -6,6 +6,33 @@
 
 执行前请确认：**部署会使用真实凭据并对外提供回调端点**。请先完成本地冒烟测试，并确认你已获得部署授权。
 
+## 独立 Story MCP
+
+`apps/story-mcp` 提供 HTTPS Streamable HTTP 端点 `/mcp`，验证通过后再启用 QQ Agent 的调用配置。可直接运行独立测试和部署预演。
+
+```sh
+pnpm --filter @mikan-utsushi/story-mcp test
+pnpm --filter @mikan-utsushi/story-mcp exec wrangler deploy --dry-run
+```
+
+从本地数据库生成语料清单，并在联网前完成校验。导出目录必须在仓库外，包含剧情和语气资料。
+
+```sh
+python3 -B scripts/ingest_rinze.py /path/to/rinze_rag.db --output /private/path/rinze-export
+python3 -B scripts/upload_rinze.py /private/path/rinze-export/manifest.json
+```
+
+获准使用云端和语料后创建 `mikan-story-rinze` 索引，维度 1024，距离 cosine，并建立字符串过滤索引 `kind` 与 `category`。通过环境提供 `CLOUDFLARE_ACCOUNT_ID`、`RINZE_WORKERS_AI_TOKEN` 和 `RINZE_VECTORIZE_TOKEN`。以下命令默认处理一批 16 条。确认小批查询可见后，可用 `--max-batches` 继续上传。同一状态文件记录已经接受的批次，资源和过期向量由操作方管理。
+
+```sh
+python3 -B scripts/upload_rinze.py /private/path/rinze-export/manifest.json \
+  --apply --index mikan-story-rinze --state /private/path/rinze-export/upload-state.json
+```
+
+Story Worker 已启用 workers.dev 域名，预览域名关闭。HTTPS 入口为 `https://mikan-story-mcp.mitian233.workers.dev/mcp`，每次请求需提供 Story Worker 的 Secret `MCP_AUTH_TOKEN`。先用 MCP 客户端独立验证鉴权、`tools/list` 和两项检索，再在主 Worker 配置 `STORY_MCP_URL`（完整 `https://…/mcp` 地址）和同值 Secret `STORY_MCP_TOKEN`。缺少配置时 QQ 聊天仍可照常运行。主 Worker 上线前核对已执行的数据库迁移版本。
+
+当前生产 QQ Worker 已启用上述配置。后续上传版本时使用 `--keep-vars` 保留线上配置，或在部署配置中显式提供同一个 `STORY_MCP_URL`。本次发布保留了 `v9` 的会话数据库绑定。
+
 ## 0. 前置条件
 
 - Cloudflare 账号，且已 `wrangler login`（本仓库不自动执行）。

@@ -18,6 +18,8 @@ export interface Env {
   LLM_FREQUENCY_PENALTY?: string;
   LLM_PRESENCE_PENALTY?: string;
   ADMIN_RETRY_SECRET?: string;
+  STORY_MCP_URL?: string;
+  STORY_MCP_TOKEN?: string;
 }
 
 export interface RuntimeConfig {

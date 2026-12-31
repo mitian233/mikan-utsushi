@@ -81,6 +81,8 @@ Join reminders default to off. The latest authorized message must explicitly req
 
 Each stable Agent owns one SQLite database under `qq:group:{group_openid}` or `qq:c2c:{user_openid}`. Initialization supports both a fresh database and the pre-Pi application's unversioned SQLite schema. The existing Worker, class, binding and namespace stay in place. D1, R2 and external queues remain outside the architecture.
 
+The Story MCP design allows Vectorize in a separate Worker for authorized character reference material. The QQ Agent exposes a configured read-only tool for that service. The shared index contains story and style records, and QQ conversations, member identifiers, personal memories, and group settings stay in each Agent's SQLite database. See the [Story MCP plan](superpowers/plans/2026-12-31-rinze-story-mcp.md).
+
 Pi Durable, Pi AI and Chord are pinned to `0.99.2`; Agents is pinned to `0.23.0`. These SDK paths are exercised in workerd. The installed Pi version uses synchronous SQLite transactions: `DurableSqliteDatabase` consumes cursors synchronously and wraps each storage commit in `transactionSync`, rejects async transaction callbacks, and closes only its SDK handle. Research against the later 1.0.0 source does not define this adapter's API.
 
 Each business attempt has an isolated Pi conversation. Conversation creation and `app.qq-attempt-link` are committed together; recovery reacquires a submission through the stable `qq-turn:{turnId}:attempt:{attempt}` request ID. Pi owns execution position. The business tables own FIFO, retry times, immutable input and terminal outcome; fibers keep execution alive and alarms reconcile persisted work. Initialization arranges recovery without waiting for a whole model run.

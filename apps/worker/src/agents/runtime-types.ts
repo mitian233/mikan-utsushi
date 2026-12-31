@@ -18,6 +18,7 @@ export interface ToolExecutionResult {
   termination?: "sent" | "silent";
 }
 export interface ToolRuntime {
+  readonly storyEnabled?: boolean;
   execute(call: ModelToolCall, context: ToolExecutionContext): Promise<ToolExecutionResult>;
 }
 export interface AttemptRow extends Record<string, string | number | null> {

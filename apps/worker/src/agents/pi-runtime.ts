@@ -11,6 +11,7 @@ import { joinReminder } from "./join-reminders";
 import { DurableSqliteDatabase, cleanupExecution } from "./pi-storage";
 import { MEMORY_TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION, hashAuditIdentifier, sanitizeAuditToolName, summarizeToolArguments, summarizeToolResult } from "./tool-runtime";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
+import { redactStoryCalls, redactStoryMessages, STORY_TOOL_DEFINITIONS } from "./story-tools";
 
 const AttemptLink = defineDocFamily<{conversationId:number},number>({kind:"app.qq-attempt-link",version:1,scope:"session",family:true,initial:conversationId=>({conversationId}),checkpointWhen:()=>true});
 export const ORDINARY_TEXT_CONTINUATION="普通 assistant 文本没有发送到 QQ。要发送请调用 send_message({content})，已经发送成功的内容不要重复。需要的话继续使用工具，完成后调用 finish_turn({}) 结束本轮；不需要回应时直接调用 finish_turn。";
@@ -36,7 +37,8 @@ export class PiRuntime {
   static async open(storage:DurableObjectStorage,options:PiRuntimeOptions):Promise<PiRuntime> {
     const host = new PiRuntime(storage,options),registry = createRegistry();
     const qqTool = qqContextDefinition(options.identity.chatKind, true);
-    const definitions = [...MEMORY_TOOL_DEFINITIONS, ...WEB_TOOL_DEFINITIONS, qqTool, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION];
+    const storyTools = options.runtime.storyEnabled ? STORY_TOOL_DEFINITIONS : [];
+    const definitions = [...MEMORY_TOOL_DEFINITIONS, ...WEB_TOOL_DEFINITIONS, qqTool, ...storyTools, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION];
     const models = createPiModels({model:options.model,client:{complete:(input,signal)=>{
       host.assertActive();
       return options.client.complete(input,AbortSignal.any([signal,host.controller!.signal]));
@@ -56,9 +58,14 @@ export class PiRuntime {
         }),
         messages: appendVoiceAnchor(baseMessages, options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor),
       };
-      host.debug("model_request",prepared,round);
+      if (options.debugEnabled) host.debug("model_request", { ...prepared, messages: redactStoryMessages(prepared.messages) }, round);
       return prepared;
-    },onResponse:result=>{host.debug("model_response",result,host.rounds());}});
+    },onResponse:result=>{
+      if (options.debugEnabled) host.debug("model_response", {
+        ...result,
+        message: { ...result.message, toolCalls: redactStoryCalls(result.message.toolCalls) },
+      }, host.rounds());
+    }});
     const tools:ToolRegistration[] = definitions.map(definition=>({
       name:definition.function.name,
       description:definition.function.description ?? "",

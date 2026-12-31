@@ -97,21 +97,29 @@ pnpm --filter @mikan-utsushi/worker exec wrangler secret put STORY_MCP_TOKEN
 
 ## 1. 安装依赖并运行门禁
 
+首次部署请复制[配置模板](../apps/worker/wrangler.example.jsonc)，再按 [README](../README.md#本地使用) 设置 Worker 名称和模型。已有部署请沿用原配置和迁移记录。`cp -n` 会跳过已存在的文件。
+
 ```bash
 pnpm install
+cp -n apps/worker/wrangler.example.jsonc apps/worker/wrangler.jsonc
+```
+
+确认配置后执行以下检查。
+
+```bash
 pnpm typecheck
 pnpm test
 pnpm --filter @mikan-utsushi/worker exec wrangler deploy --dry-run
 ```
 
-四项全部通过后再继续。
+检查全部通过后再继续。
 
 ## 2. 配置本地开发凭据（可选）
 
 本地调试时凭据放在 `apps/worker/.dev.vars`（不是仓库根目录）：
 
 ```bash
-cp .dev.vars.example apps/worker/.dev.vars
+cp -n .dev.vars.example apps/worker/.dev.vars
 ```
 
 `.dev.vars` 已被 `.gitignore` 忽略。放在根目录不会被 `pnpm dev` 加载，所有 Secret 会是 undefined。
@@ -342,7 +350,7 @@ pnpm db:purge --yes      # 跳过确认
 pnpm db:purge --dry-run  # 只打印将要新增的迁移和执行步骤
 ```
 
-脚本做的事：先在 `wrangler.jsonc` 里追加一条 `deleted_classes` 迁移并临时去掉 `GROUP_CHAT_AGENT` 绑定部署一次（该 Durable Object 类下的所有群、所有私聊的聊天记录、Memory、队列和进行中的任务一起删除），再追加一条 `new_sqlite_classes` 迁移把同名类重建回来并部署一次（对象从空库开始）。迁移 tag 按现有 `vN` 自动递增（当前已用到 `v3`，下次执行会生成 `v4`/`v5`），第二次部署会把新迁移写回 `wrangler.jsonc`，需要一并提交。
+脚本做的事：先在 `wrangler.jsonc` 里追加一条 `deleted_classes` 迁移并临时去掉 `GROUP_CHAT_AGENT` 绑定部署一次（该 Durable Object 类下的所有群、所有私聊的聊天记录、Memory、队列和进行中的任务一起删除），再追加一条 `new_sqlite_classes` 迁移把同名类重建回来并部署一次（对象从空库开始）。迁移 tag 按现有 `vN` 自动递增。第二次部署会把新迁移写回本地 `wrangler.jsonc`。Git 已忽略该文件，请自行备份，换机器部署时沿用这份配置。
 
 注意：
 

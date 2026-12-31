@@ -15,6 +15,6 @@ function markdownAsText() {
 }
 
 export default defineConfig({
-  plugins: [markdownAsText(), cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })],
+  plugins: [markdownAsText(), cloudflareTest({ wrangler: { configPath: "./wrangler.example.jsonc" } })],
   test: { maxWorkers: 1 },
 });

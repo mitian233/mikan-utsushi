@@ -261,7 +261,7 @@ async function main() {
     const health = runCurl(healthUrl);
     console.log(`健康检查 ${healthUrl}: ${health}`);
   }
-  console.log(`\n完成。wrangler.jsonc 已记录新迁移 ${deleteTag}、${createTag}，记得一并提交。`);
+  console.log(`\n完成。wrangler.jsonc 已记录新迁移 ${deleteTag}、${createTag}，请备份本地配置。`);
   return 0;
 }
 

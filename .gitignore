@@ -1,5 +1,7 @@
 node_modules/
 .wrangler/
+/apps/worker/wrangler.jsonc
+/apps/worker/wrangler.purge-delete.jsonc
 .dev.vars
 .env
 dist/

@@ -34,11 +34,19 @@ docs/                    PRD、架构与项目分析
 
 ## 本地使用
 
-依赖安装和 Cloudflare 登录不会由测试自动执行：
+首次创建自己的 QQ 机器人时，在仓库根目录复制 [Wrangler 配置模板](apps/worker/wrangler.example.jsonc) 和本地凭据模板。`cp -n` 会保留已有文件。
 
 ```bash
 pnpm install
-cp .dev.vars.example apps/worker/.dev.vars
+cp -n apps/worker/wrangler.example.jsonc apps/worker/wrangler.jsonc
+cp -n .dev.vars.example apps/worker/.dev.vars
+```
+
+1. 打开 `apps/worker/wrangler.jsonc`，把 `name` 改为自己的 Worker 名称。模板以 DeepSeek 为例，按所用服务填写 `LLM_CHAT_COMPLETIONS_URL` 和 `LLM_MODEL`。如果模型支持图片，可将 `VISION_ENABLED` 设为 `"true"`。
+2. 在 `apps/worker/.dev.vars` 中填写下方四项凭据，并核对模型地址、名称和图片开关。本地同名变量会覆盖模板中的值。正式上线时按[生产部署清单](docs/deployment.md#3-写入生产-secret)单独设置凭据。
+3. Git 会忽略这两个本地文件。已有机器人请备份并沿用原配置，特别是 `name` 和 `migrations`。测试直接读取示例文件。
+
+```bash
 pnpm typecheck
 pnpm test
 pnpm dev

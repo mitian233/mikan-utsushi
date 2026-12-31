@@ -1,0 +1,31 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  // 新机器人使用独立名称，后续部署沿用同一名称。
+  "name": "my-qq-bot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "GROUP_CHAT_AGENT", "class_name": "GroupChatAgent" }
+    ]
+  },
+  // 只用于首次建库。已有机器人请保留自己的完整迁移记录。
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["GroupChatAgent"] }
+  ],
+  // QQ_APP_ID、QQ_APP_SECRET、LLM_API_KEY、EXA_API_KEY 通过 Wrangler Secret 设置。
+  "vars": {
+    "LLM_CHAT_COMPLETIONS_URL": "https://api.deepseek.com/chat/completions",
+    "LLM_MODEL": "deepseek-chat",
+    "VISION_ENABLED": "false",
+    "MODEL_MAX_ROUNDS": "6",
+    "CONTEXT_MESSAGE_LIMIT": "30",
+    "MESSAGE_RETENTION_LIMIT": "5000",
+    "TURN_DEBUG_ENABLED": "false",
+    // 启用剧情检索时填写自己的地址，并配置 STORY_MCP_TOKEN Secret。
+    // "STORY_MCP_URL": "https://your-story-worker.example.com/mcp",
+  },
+  "observability": { "enabled": true }
+}

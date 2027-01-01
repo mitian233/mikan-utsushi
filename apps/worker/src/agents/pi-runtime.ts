@@ -2,9 +2,11 @@ import { hasDispatched, recordTurnFinish, recoverPlannedDeliveries, turnCompleti
 import { BACKGROUND_CONTEXT, awaitWithContext, withAbortSignal } from "@earendil-works/chord/context";
 import { GenerationTask, Harness, ToolTask, configure, createRegistry, defineDocFamily, defineExtension, hook, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import { createPiModels, type PiCompletionClient, type ModelMessage } from "@mikan-utsushi/model-provider";
+import { createPiModels, type PiCompletionClient } from "@mikan-utsushi/model-provider";
+import { DEFAULT_CONTEXT_TOKEN_LIMIT } from "../env";
 import { DEFAULT_CHARACTER_CARD } from "../prompts";
-import { appendVoiceAnchor } from "./context";
+import { appendVoiceAnchor, type ContextSnapshot } from "./context";
+import { fitContext } from "./context-budget";
 import { qqContextDefinition } from "./qq-context";
 import { mayInspectManagement } from "./group-admin";
 import { joinReminder } from "./join-reminders";
@@ -20,6 +22,7 @@ export interface PiRuntimeOptions {
   client: PiCompletionClient;
   runtime: ToolRuntime;
   identity: ConversationIdentity;
+  contextTokenLimit?: number;
   debugEnabled?: boolean;
   voiceAnchor?: string;
 }
@@ -46,19 +49,17 @@ export class PiRuntime {
       const attempt = host.assertActive();
       const round = host.rounds();
       if (round > attempt.max_rounds) { host.policyError="max_rounds"; throw new Error("Model round budget exhausted"); }
-      const snapshot = JSON.parse(attempt.input_snapshot_json!) as ModelMessage[];
+      const snapshot = JSON.parse(attempt.input_snapshot_json!) as ContextSnapshot;
       const placeholder = input.messages.findIndex(message=>message.role === "user");
-      const baseMessages = [...snapshot, ...input.messages.slice(placeholder + 1)];
-      const prepared = {
-        ...input,
-        tools: joinReminder(storage.sql, attempt.turn_id) ? input.tools.filter(tool =>
-          tool.function.name === "send_message" || tool.function.name === "finish_turn") : input.tools.map(tool => {
-          if (tool.function.name !== "qq_context" || options.identity.chatKind !== "group") return tool;
-          return qqContextDefinition("group", mayInspectManagement(storage.sql, attempt.turn_id, attempt.speaker_id), storage.sql);
-        }),
-        messages: appendVoiceAnchor(baseMessages, options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor),
-      };
-      if (options.debugEnabled) host.debug("model_request", { ...prepared, messages: redactStoryMessages(prepared.messages) }, round);
+      const tail = appendVoiceAnchor(input.messages.slice(placeholder + 1), options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor);
+      const tools = joinReminder(storage.sql, attempt.turn_id) ? input.tools.filter(tool =>
+        tool.function.name === "send_message" || tool.function.name === "finish_turn") : input.tools.map(tool => {
+        if (tool.function.name !== "qq_context" || options.identity.chatKind !== "group") return tool;
+        return qqContextDefinition("group", mayInspectManagement(storage.sql, attempt.turn_id, attempt.speaker_id), storage.sql);
+      });
+      const { messages, estimatedTokens, removed } = fitContext(snapshot, tail, tools, options.contextTokenLimit ?? DEFAULT_CONTEXT_TOKEN_LIMIT);
+      const prepared = { ...input, tools, messages };
+      if (options.debugEnabled) host.debug("model_request", { ...prepared, estimatedTokens, removedHistoryMessages: removed, messages: redactStoryMessages(prepared.messages) }, round);
       return prepared;
     },onResponse:result=>{
       if (options.debugEnabled) host.debug("model_response", {

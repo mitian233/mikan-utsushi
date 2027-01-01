@@ -22,6 +22,7 @@ describe("parseRuntimeConfig", () => {
       model: "deepseek-chat",
       visionEnabled: true,
       contextMessageLimit: 30,
+      contextTokenLimit: 500_000,
       messageRetentionLimit: 5000,
       modelMaxRounds: 6,
     });
@@ -71,6 +72,14 @@ describe("parseRuntimeConfig", () => {
 
   it.each(["0", "-1", "1.5", "abc", ""])("rejects a non-positive integer limit: %s", (limit) => {
     expect(() => parseRuntimeConfig(validEnv({ CONTEXT_MESSAGE_LIMIT: limit }))).toThrow();
+  });
+
+  it("accepts a custom context token limit", () => {
+    expect(parseRuntimeConfig(validEnv({ CONTEXT_TOKEN_LIMIT: "8192" })).contextTokenLimit).toBe(8192);
+  });
+
+  it.each(["0", "-1", "1.5", "abc", "", "9007199254740992"])("rejects an invalid context token limit: %s", (value) => {
+    expect(() => parseRuntimeConfig(validEnv({ CONTEXT_TOKEN_LIMIT: value }))).toThrow("CONTEXT_TOKEN_LIMIT");
   });
 
   it("accepts a custom model max rounds setting", () => {

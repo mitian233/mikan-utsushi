@@ -4,7 +4,7 @@ import type { RuntimeConfig } from "../../src/env";
 import type { AttemptRow, ToolExecutionContext } from "../../src/agents/runtime-types";
 import { initializeSchema } from "../../src/agents/schema";
 
-export const fixtureConfig:RuntimeConfig={qqAppId:'synthetic-app',qqAppSecret:'synthetic-secret',qqApiBase:'https://qq.fixture.test',qqTokenUrl:'https://token.fixture.test',llmUrl:'https://llm.fixture.test/custom?route=unchanged',llmApiKey:'synthetic-key',model:'fixture',exaApiKey:'synthetic-exa',visionEnabled:true,contextMessageLimit:30,messageRetentionLimit:50,modelMaxRounds:6,turnDebugEnabled:false};
+export const fixtureConfig:RuntimeConfig={qqAppId:'synthetic-app',qqAppSecret:'synthetic-secret',qqApiBase:'https://qq.fixture.test',qqTokenUrl:'https://token.fixture.test',llmUrl:'https://llm.fixture.test/custom?route=unchanged',llmApiKey:'synthetic-key',model:'fixture',exaApiKey:'synthetic-exa',visionEnabled:true,contextMessageLimit:30,contextTokenLimit:500_000,messageRetentionLimit:50,modelMaxRounds:6,turnDebugEnabled:false};
 export function fixtureMessage(id:string,chatKind:'group'|'c2c'='group',chatId='fixture'):ChatMessage {
  return {platform:'qq',eventId:`event-${id}`,messageId:`message-${id}`,chatKind,chatId,userId:'member',text:id,images:[],timestamp:Date.now()};
 }

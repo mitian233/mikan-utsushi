@@ -10,6 +10,7 @@ export interface Env {
   EXA_API_KEY: string;
   VISION_ENABLED?: string;
   CONTEXT_MESSAGE_LIMIT?: string;
+  CONTEXT_TOKEN_LIMIT?: string;
   MESSAGE_RETENTION_LIMIT?: string;
   MODEL_MAX_ROUNDS?: string;
   TURN_DEBUG_ENABLED?: string;
@@ -33,6 +34,7 @@ export interface RuntimeConfig {
   exaApiKey: string;
   visionEnabled: boolean;
   contextMessageLimit: number;
+  contextTokenLimit: number;
   messageRetentionLimit: number;
   modelMaxRounds: number;
   turnDebugEnabled: boolean;
@@ -45,6 +47,7 @@ export interface RuntimeConfig {
 const DEFAULT_QQ_API_BASE = "https://api.bot.qq.com";
 const DEFAULT_QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken";
 const DEFAULT_CONTEXT_MESSAGE_LIMIT = 30;
+export const DEFAULT_CONTEXT_TOKEN_LIMIT = 500_000;
 const DEFAULT_MESSAGE_RETENTION_LIMIT = 5000;
 const DEFAULT_MODEL_MAX_ROUNDS = 6;
 
@@ -58,6 +61,11 @@ export function parseRuntimeConfig(env: Env): RuntimeConfig {
     env.CONTEXT_MESSAGE_LIMIT,
     DEFAULT_CONTEXT_MESSAGE_LIMIT,
     "CONTEXT_MESSAGE_LIMIT",
+  );
+  const contextTokenLimit = parsePositiveInteger(
+    env.CONTEXT_TOKEN_LIMIT,
+    DEFAULT_CONTEXT_TOKEN_LIMIT,
+    "CONTEXT_TOKEN_LIMIT",
   );
   const messageRetentionLimit = parsePositiveInteger(
     env.MESSAGE_RETENTION_LIMIT,
@@ -84,6 +92,7 @@ export function parseRuntimeConfig(env: Env): RuntimeConfig {
     exaApiKey: requiredString(env.EXA_API_KEY, "EXA_API_KEY"),
     visionEnabled,
     contextMessageLimit,
+    contextTokenLimit,
     messageRetentionLimit,
     modelMaxRounds,
     turnDebugEnabled,

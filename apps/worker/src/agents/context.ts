@@ -79,28 +79,37 @@ function memoryLines(memories: InitialModelMessagesInput["preloadedMemories"]): 
   return lines;
 }
 
-function appendHistory(messages: ModelMessage[], input: InitialModelMessagesInput) {
-  const currentIds = new Set(input.turnMessages.map(message => message.id));
-  const history = input.recentVisibleMessages
-    .filter(message => message.status === "visible" && isChatMessage(message) && !currentIds.has(message.id))
-    .slice(-input.runtimeConfig.contextMessageLimit);
+// Keep message boundaries until the request budget is known. Existing snapshots
+// and reminders are already rendered arrays and have no safely removable history.
+export type ContextSnapshot = ModelMessage[] | {
+  prefix: ModelMessage[];
+  history: { direction: ContextMessage["direction"]; text: string }[];
+  currentLines: string[];
+  images: ModelContentPart[];
+};
 
-  // Keep the last run of inbound lines open until current text and images have been added.
+export function renderContext(snapshot: ContextSnapshot, skip = 0): ModelMessage[] {
+  if (Array.isArray(snapshot)) return snapshot;
+  const messages = [...snapshot.prefix];
   const lines: string[] = [];
-  const inboundHistory: string[] = [];
-  for (const message of history) {
-    if (!message.text) continue;
-    if (message.direction === "inbound") {
-      inboundHistory.push(message.text);
-      lines.push(message.text);
-    } else {
+  for (const row of snapshot.history.slice(skip)) {
+    if (row.direction === "inbound") lines.push(row.text);
+    else {
       if (lines.length) messages.push({ role: "user", content: lines.join("\n") });
       lines.length = 0;
-      messages.push({ role: "assistant", content: message.text });
+      messages.push({ role: "assistant", content: row.text });
     }
   }
-
-  return { lines, recentInbound: inboundHistory.slice(-3) };
+  lines.push(...snapshot.currentLines);
+  const { images } = snapshot;
+  const text = lines.join("\n");
+  if (text || images.length) {
+    const content: string | ModelContentPart[] = images.length
+      ? [...(text ? [{ type: "text" as const, text }] : []), ...images]
+      : text;
+    messages.push({ role: "user", content });
+  }
+  return messages;
 }
 
 function appendCurrentTurn(
@@ -120,13 +129,23 @@ function appendCurrentTurn(
 }
 
 export function buildInitialModelMessages(input: InitialModelMessagesInput): ModelMessage[] {
+  return renderContext(buildContextSnapshot(input));
+}
+
+export function buildContextSnapshot(input: InitialModelMessagesInput): ContextSnapshot {
   const messages: ModelMessage[] = [{
     role: "system",
     content: input.systemPrompt ?? composeSystemPrompt(RUNTIME_PROTOCOL, input.characterCard ?? DEFAULT_CHARACTER_CARD),
   }];
   // Examples and lore require an explicit card or list. An explicit [] disables either slot.
   appendExamples(messages, input.exampleDialogue ?? input.characterCard?.exampleDialogue ?? []);
-  const { lines, recentInbound } = appendHistory(messages, input);
+  const currentIds = new Set(input.turnMessages.map(message => message.id));
+  const history = input.recentVisibleMessages
+    .filter(message => message.status === "visible" && isChatMessage(message) && !currentIds.has(message.id))
+    .slice(-input.runtimeConfig.contextMessageLimit)
+    .flatMap(({ direction, text }) => text ? [{ direction, text }] : []);
+  const recentInbound = history.filter(row => row.direction === "inbound").slice(-3).map(row => row.text);
+  const lines: string[] = [];
   const current = input.turnMessages.filter(message => isChatMessage(message) && message.direction === "inbound");
   const lore = selectLoreEntries(input.loreEntries ?? input.characterCard?.loreEntries ?? [], [
     ...recentInbound, ...current.map(message => message.text ?? ""),
@@ -135,14 +154,8 @@ export function buildInitialModelMessages(input: InitialModelMessagesInput): Mod
   if (references.length) lines.push(REFERENCE_HEADER, ...references);
 
   const images = appendCurrentTurn(lines, current, input.chatKind, input.runtimeConfig.visionEnabled);
-  const text = lines.join("\n");
-  if (text || images.length) {
-    const content: string | ModelContentPart[] = images.length
-      ? [...(text ? [{ type: "text" as const, text }] : []), ...images]
-      : text;
-    messages.push({ role: "user", content });
-  }
-  return messages;
+  const snapshot = { prefix: messages, history, currentLines: lines, images };
+  return history.length ? snapshot : renderContext(snapshot);
 }
 
 export function appendVoiceAnchor(messages: readonly ModelMessage[], voiceAnchor: string): ModelMessage[] {

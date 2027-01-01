@@ -148,12 +148,15 @@ pnpm exec wrangler secret put EXA_API_KEY
 | `QQ_TOKEN_URL` | 否 | `https://bots.qq.com/app/getAppAccessToken` | 生产保持默认 |
 | `VISION_ENABLED` | 否 | `true` | 只能是 `true` 或 `false` |
 | `CONTEXT_MESSAGE_LIMIT` | 否 | `30` | 自动注入模型上下文的最新可见聊天消息条数，正整数 |
+| `CONTEXT_TOKEN_LIMIT` | 否 | `500000` | 每轮模型请求的上下文 token 预算，正整数 |
 | `MESSAGE_RETENTION_LIMIT` | 否 | `5000` | 正整数，且 ≥ `CONTEXT_MESSAGE_LIMIT` |
 | `MODEL_MAX_ROUNDS` | 否 | `6` | 单轮模型调用最大轮次，正整数 |
 | `TURN_DEBUG_ENABLED` | 否 | `false` | 只能是 `true` 或 `false`；见下方「排查问题」 |
 | `ADMIN_RETRY_SECRET` | 否 | 无 | 手动重试 turn 的管理接口 Secret；仅临时排障使用 |
 
 `LLM_CHAT_COMPLETIONS_URL`、`LLM_MODEL` 是必填但没有默认值，若未设置，配置解析会在首个回调时抛错。建议与 Secret 一起通过 Wrangler 配置或 `--var` 明确设置。
+
+每轮请求模型前，系统都会估算本次请求的 token 数，并预留 10% 的余量。按默认配置，估算超过 450000 个 token 时，系统会从最早的历史消息开始移除，直到请求符合预算。调整只影响本次请求，保留当前消息和工具结果，数据库中的记录不变。如果移除全部历史消息后仍超出预算，系统会保留必要内容，继续尝试请求模型。
 
 ## 4. 部署
 

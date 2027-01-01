@@ -5,7 +5,7 @@ import { messagePlaceholder, QQBotClient, type QQContextEvent } from "@mikan-uts
 import { Agent, type FiberRecoveryContext, type Schedule } from "agents";
 import { parseRuntimeConfig, type Env, type RuntimeConfig } from "../env";
 import { DEFAULT_CHARACTER_CARD } from "../prompts";
-import { buildInitialModelMessages, type ContextMessage } from "./context";
+import { buildContextSnapshot, type ContextMessage } from "./context";
 import { initializeSchema } from "./schema";
 import { applyGroupState } from "./group-state";
 import { canAnnounceJoin, joinReminder, reminderMessages } from "./join-reminders";
@@ -232,7 +232,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         ).toArray();
       const preloadedMemories = reminder ? [] : latestMemories("group", "");
       if (speakerId !== null) preloadedMemories.push(...latestMemories("user", speakerId));
-      const snapshot = reminder ? reminderMessages(sql, reminder.auto_approved === 1) : buildInitialModelMessages({
+      const snapshot = reminder ? reminderMessages(sql, reminder.auto_approved === 1) : buildContextSnapshot({
         runtimeConfig: config,
         chatKind: this.agentIdentity().chatKind,
         characterCard: DEFAULT_CHARACTER_CARD,
@@ -294,7 +294,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
     if (this.host) return this.host;
     if (!this.hostOpening) {
       const config={...this.getRuntimeConfig(),model};
-      this.hostOpening=PiRuntime.open(this.ctx.storage,{model,client:this.createModelClient(config),runtime:this.createToolRuntime(config),identity:this.agentIdentity(),debugEnabled:config.turnDebugEnabled});
+      this.hostOpening=PiRuntime.open(this.ctx.storage,{model,client:this.createModelClient(config),runtime:this.createToolRuntime(config),identity:this.agentIdentity(),contextTokenLimit:config.contextTokenLimit,debugEnabled:config.turnDebugEnabled});
     }
     try {this.host=await this.hostOpening;return this.host;}
     finally {this.hostOpening=undefined;}

@@ -26,7 +26,9 @@ function role(value: unknown) {
 }
 
 // No raw callback objects, signed attachment URLs or message_scene.ext tokens.
-export function messageDetails(data: Fields, group: boolean): QQMessageDetails | undefined {
+export function messageDetails(
+  data: Fields, group: boolean, onQuotedAttachments?: (attachments: unknown[]) => void,
+): QQMessageDetails | undefined {
   let truncated = false;
   let remainingElements = 16;
   function text(value: unknown, limit = 128): string | undefined {
@@ -75,17 +77,19 @@ export function messageDetails(data: Fields, group: boolean): QQMessageDetails |
       }),
     });
   }
-  function elements(value: unknown, depth: number): Fields[] | undefined {
+  function elements(value: unknown, depth: number, inQuote: boolean): Fields[] | undefined {
     return list(value, item => {
       if (depth >= 3 || remainingElements <= 0) {
         truncated = true;
         return;
       }
       remainingElements--;
+      const quoted = inQuote || item.message_type === 103;
+      if (quoted && Array.isArray(item.attachments)) onQuotedAttachments?.(item.attachments.slice(0, 10));
       return present({
         msg_idx: text(item.msg_idx), message_type: number(item.message_type), content: text(item.content, 1024),
         attachments: list(item.attachments, attachment), ark_data: card(item.ark_data),
-        msg_elements: elements(item.msg_elements, depth + 1),
+        msg_elements: elements(item.msg_elements, depth + 1, quoted),
       });
     });
   }
@@ -106,7 +110,7 @@ export function messageDetails(data: Fields, group: boolean): QQMessageDetails |
     mentions: group ? list(data.mentions, person) : undefined,
     attachments: list(data.attachments, attachment),
     ark_data: card(data.ark_data),
-    msg_elements: elements(data.msg_elements, 0),
+    msg_elements: elements(data.msg_elements, 0, data.message_type === 103),
   };
   if (!Object.values(details).some(value => value !== undefined)) return;
   // Retain the authenticated author's role even if a forwarded thread exceeds the budget.

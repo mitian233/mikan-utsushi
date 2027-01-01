@@ -110,6 +110,35 @@ it.each(["group", "c2c"] as const)("blocks forged inputs and out-of-scope action
   });
 });
 
+it.each([true, false])("handles a group mention quoting an unseen image with vision=%s", async visionEnabled => {
+  await inChat("group", async (state, instance) => {
+    const inputs: PiCompletionInput[] = [];
+    Object.assign(instance, {
+      schedule: async () => ({ id: "controlled" }),
+      getRuntimeConfig: () => ({ ...fixtureConfig, visionEnabled }),
+      createToolRuntime: () => new MemoryToolRuntime(state.storage.sql, {
+        transactionSync: fn => state.storage.transactionSync(fn),
+      }),
+      createModelClient: (): PiCompletionClient => ({ complete: async input => {
+        inputs.push(structuredClone(input));
+        return fixtureCompletion([fixtureCall("finish_turn", {})]);
+      } }),
+    });
+    const url = "https://example.test/unseen.jpg?rkey=fixture";
+    const message = normalizeQQMessage({ op: 0, t: "GROUP_AT_MESSAGE_CREATE", d: {
+      id: "mention", group_openid: "fixture", author: { member_openid: "speaker" },
+      content: "look", message_type: 103,
+      msg_elements: [{ attachments: [{ content_type: "image/jpeg", url }] }],
+    } });
+    await instance.receiveMessage(message!);
+    await instance.flushPending();
+    await instance.runTurn({ turnId: "1" });
+    const prompt = JSON.stringify(inputs[0]!.messages);
+    expect(prompt).toContain("[引用消息] look");
+    expect(prompt.includes(url)).toBe(visionEnabled);
+  });
+});
+
 it("makes an attached quote discoverable without preloading its content or requiring extra events", async () => {
   await inChat("c2c", async (state, instance) => {
     const agent = instance as unknown as Omit<GroupChatAgent, never> & {

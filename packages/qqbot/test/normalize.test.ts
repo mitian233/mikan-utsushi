@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { normalizeQQMessage } from "../src/normalize";
 
 describe("normalizeQQMessage", () => {
+  it("collects quoted images from a group mention without exposing signed URLs in details", () => {
+    const photo = { content_type: "image/jpeg", url: "https://example.test/photo?rkey=signed" };
+    const nested = { filename: "nested.png", url: "https://example.test/nested" };
+    const result = normalizeQQMessage({ op: 0, t: "GROUP_AT_MESSAGE_CREATE", d: {
+      id: "mention", group_openid: "group", author: { member_openid: "speaker" },
+      message_type: 103, msg_elements: [
+        { attachments: [photo, { ...nested, content_type: "file" }] },
+        { msg_elements: [{ attachments: [nested, photo] }] },
+      ],
+    } });
+    expect(result).toMatchObject({ requiresReply: true, text: "[引用消息]",
+      images: [{ url: photo.url }, { url: nested.url, fileId: nested.filename }] });
+    expect(JSON.stringify(result?.qqDetails)).not.toContain("https://");
+  });
+
   it("normalizes a QQ group mention with an image and reply reference", () => {
     const result = normalizeQQMessage({
       id: "event-group-1",
@@ -238,6 +253,14 @@ describe("current QQ message details", () => {
       },
       message_scene: { ext: ["auth_token=forbidden"] }, ...extra,
     },
+  });
+
+  it("keeps direct images first and ignores unrelated forwarded attachments", () => {
+    const direct = { url: "https://example.test/direct.png" };
+    const quoted = { url: "https://example.test/quoted.png" };
+    const msg_elements = [{ attachments: [direct, quoted] }];
+    expect(group({ message_type: 103, attachments: [direct], msg_elements })?.images).toEqual([direct, quoted]);
+    expect(group({ message_type: 102, msg_elements })?.images).toEqual([]);
   });
 
   it("keeps the group role, mentions, references and cards without forwarding raw QQ fields", () => {

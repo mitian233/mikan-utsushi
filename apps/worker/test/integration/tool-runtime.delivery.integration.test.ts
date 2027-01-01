@@ -1,9 +1,96 @@
 import { env,reset,runInDurableObject } from 'cloudflare:test';
 import { afterEach,expect,it } from 'vitest';
-import { MemoryToolRuntime } from '../../src/agents/tool-runtime';
+import { MemoryToolRuntime, SEND_MESSAGE_TOOL_DEFINITION } from '../../src/agents/tool-runtime';
 import { seedAttempt,fixtureCall } from './runtime-fixtures';
 
 afterEach(async()=>{await reset();});
+const time = '2027-01-02T08:00:00+08:00';
+
+it('keeps the timestamp warning when wakeups replace the tool summary', () => {
+ expect(SEND_MESSAGE_TOOL_DEFINITION.function.parameters).toMatchObject({
+  properties:{content:{description:expect.stringContaining('不要照抄内部时间标签')}},
+ });
+});
+
+it.each(['group','c2c'] as const)('removes copied time markers before measuring, planning, replaying and saving a %s reply', async chatKind => {
+ const ns = env.GROUP_CHAT_AGENT as DurableObjectNamespace;
+ await runInDurableObject(ns.get(ns.idFromName(`qq:${chatKind}:fixture`)), async (_, state) => {
+  const {context} = seedAttempt(state.storage, {chatKind}), sql = state.storage.sql;
+  const sent: string[] = [], plans: string[] = [];
+  const runtime = new MemoryToolRuntime(sql, {
+   transactionSync: fn => state.storage.transactionSync(fn),
+   qqClient: {sendText: async (_target, content) => {
+    sent.push(content);
+    plans.push(sql.exec<{content:string}>("SELECT content FROM qq_deliveries WHERE status='planned'").one().content);
+    return {outcome:'sent', messageId:'confirmed'};
+   }},
+  });
+  const scene = chatKind === 'group' ? '[群聊][@你]' : '[私聊]';
+  const reply = '早'.repeat(197) + '\n集合';
+  const marked = [
+   `【当前时间 ${time}】`,
+   `${scene}【发言时间 ${time}】 ${'早'.repeat(197)}`,
+   `【下条回复时间 ${time}】`,
+   `集合【计划时间 ${time}】`,
+  ].join('\n');
+  const send = (content:string) => runtime.execute(fixtureCall('send_message',{content}), context);
+  const result = await send(marked);
+  expect(JSON.parse(result.content)).toMatchObject({outcome:'sent'});
+  expect(await send(reply)).toEqual(result);
+  expect(plans).toEqual([reply]);
+  expect(sent).toEqual([reply]);
+  expect(sql.exec('SELECT text FROM qq_messages').toArray()).toEqual([{text:reply}]);
+ });
+});
+
+it('rejects empty marked output and preserves ordinary timestamps, tags and formatting', async () => {
+ const ns = env.GROUP_CHAT_AGENT as DurableObjectNamespace;
+ await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')), async (_, state) => {
+  const {context} = seedAttempt(state.storage), sql = state.storage.sql;
+  const sent: string[] = [];
+  const runtime = new MemoryToolRuntime(sql, {
+   transactionSync: fn => state.storage.transactionSync(fn),
+   qqClient: {sendText: async (_target, content) => { sent.push(content); return {outcome:'sent'}; }},
+  });
+  const send = async (content:string) => JSON.parse((await runtime.execute(fixtureCall('send_message',{content}), context)).content);
+  expect(await send(`  【发言时间 ${time}】[群聊][@你] \n [私聊] 【下条回复时间 ${time}】 `)).toHaveProperty('error');
+  expect(await send(`【发言时间 ${time}】${'长'.repeat(201)}`)).toHaveProperty('error');
+  expect(sent).toEqual([]);
+  expect(sql.exec('SELECT * FROM qq_deliveries').toArray()).toEqual([]);
+  const text = `  【集合时间 ${time}】\n[群聊] 明早 08:00\n\n【计划时间 明天】 ${time}  `;
+  expect(await send(text)).toMatchObject({outcome:'sent'});
+  expect(sent).toEqual([text]);
+ });
+});
+
+it('verifies all-member announcements against the original text without stripping labels', async () => {
+ const ns = env.GROUP_CHAT_AGENT as DurableObjectNamespace;
+ await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')), async (_, state) => {
+  const {context} = seedAttempt(state.storage), sql = state.storage.sql;
+  const body = `【计划时间 ${time}】集合`;
+  sql.exec("INSERT INTO qq_events VALUES('announcement',1)");
+  sql.exec(`INSERT INTO qq_messages(direction,event_id,user_id,text,reply_required,qq_details_json,turn_id,batch_position,status,created_at)
+   VALUES('inbound','announcement','member',?,1,?,1,0,'batched',1)`, '@全体成员：' + body, JSON.stringify({author:{member_role:'admin'}}));
+  const sent: string[] = [];
+  const runtime = new MemoryToolRuntime(sql, {
+   transactionSync: fn => state.storage.transactionSync(fn),
+   qqClient: {
+    query: async () => ({member_openid:'bot', member_role:'admin', admin_permissions:[{permission:'at_all_members', group_authorized:true}]}),
+    sendText: async (_target, content, _signal, check) => {
+     if (!check?.()) throw new Error('missing permission');
+     sent.push(content);
+     return {outcome:'sent'};
+    },
+   },
+  });
+  const send = async (content:string) => JSON.parse((await runtime.execute(fixtureCall('send_message',{content}), context)).content);
+  const original = '<qqbot-at-everyone /> ' + body;
+  expect(await send(`【当前时间 ${time}】${original}`)).toHaveProperty('error');
+  expect(await send(original)).toMatchObject({outcome:'sent'});
+  expect(sent).toEqual([original]);
+ });
+});
+
 it.each(['planned','outcome_unknown'] as const)('preserves the %s barrier across task IDs and reopening',async status=>{
  const ns=env.GROUP_CHAT_AGENT as DurableObjectNamespace;
  await runInDurableObject(ns.get(ns.idFromName('qq:group:fixture')),async(_instance,state)=>{

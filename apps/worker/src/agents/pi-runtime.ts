@@ -11,6 +11,7 @@ import { rejectedImage } from "./describe-image";
 import { qqContextDefinition } from "./qq-context";
 import { mayInspectManagement } from "./group-admin";
 import { joinReminder } from "./join-reminders";
+import { WAKEUP_TOOLS, wakeupForTurn, wakeupToolAllowed } from "./wakeups";
 import { DurableSqliteDatabase, cleanupExecution } from "./pi-storage";
 import { MEMORY_TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION, hashAuditIdentifier, sanitizeAuditToolName, summarizeToolArguments, summarizeToolResult } from "./tool-runtime";
 import type { AttemptRow, ConversationIdentity, ToolRuntime, TurnExecutionResult } from "./runtime-types";
@@ -45,7 +46,8 @@ export class PiRuntime {
     const host = new PiRuntime(storage,options),registry = createRegistry();
     const qqTool = qqContextDefinition(options.identity.chatKind, true);
     const storyTools = options.runtime.storyEnabled ? STORY_TOOL_DEFINITIONS : [];
-    const definitions = [...MEMORY_TOOL_DEFINITIONS, ...WEB_TOOL_DEFINITIONS, qqTool, ...storyTools, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION];
+    const wakeupTools = options.identity.chatKind === "group" ? WAKEUP_TOOLS : [];
+    const definitions = [...MEMORY_TOOL_DEFINITIONS, ...WEB_TOOL_DEFINITIONS, qqTool, ...storyTools, ...wakeupTools, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION];
     const models = createPiModels({model:options.model,client:{complete:async(input,signal)=>{
       const attempt = host.assertActive();
       const combined = AbortSignal.any([signal,host.controller!.signal]);
@@ -83,9 +85,15 @@ export class PiRuntime {
         if (hasDispatched(storage.sql, attempt.turn_id)) snapshot.currentImages = [];
       }
       const placeholder = input.messages.findIndex(message=>message.role === "user");
-      const tail = appendVoiceAnchor(input.messages.slice(placeholder + 1), options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor);
-      const tools = joinReminder(storage.sql, attempt.turn_id) ? input.tools.filter(tool =>
-        tool.function.name === "send_message" || tool.function.name === "finish_turn") : input.tools.map(tool => {
+      const tail = appendVoiceAnchor(input.messages.slice(placeholder + 1), options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor, Date.now());
+      const wakeup = wakeupForTurn(storage.sql, attempt.turn_id);
+      const join = joinReminder(storage.sql, attempt.turn_id);
+      const tools = input.tools.filter(tool => {
+        if (wakeup) return wakeupToolAllowed(wakeup, tool.function.name);
+        return !join || tool.function.name === "send_message" || tool.function.name === "finish_turn";
+      }).map(tool => {
+        if (wakeup && tool.function.name === "send_message") return { ...tool, function: { ...tool.function,
+          description: "向当前群主动发送一条不超过 200 字的提醒。发送后本轮立即结束。" } };
         if (tool.function.name !== "qq_context" || options.identity.chatKind !== "group") return tool;
         return qqContextDefinition("group", mayInspectManagement(storage.sql, attempt.turn_id, attempt.speaker_id), storage.sql);
       });

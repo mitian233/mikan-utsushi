@@ -62,6 +62,33 @@ CREATE TABLE IF NOT EXISTS qq_join_reminder_turns (
   auto_approved INTEGER NOT NULL CHECK (auto_approved IN (0,1))
 ) STRICT;
 
+-- Each database belongs to one chat. A one-shot has no next_at while queued.
+CREATE TABLE IF NOT EXISTS qq_wakeups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id TEXT NOT NULL,
+  trigger_text TEXT NOT NULL,
+  next_at INTEGER,
+  repeat TEXT NOT NULL CHECK (repeat IN ('once','daily','weekly','interval')),
+  interval_ms INTEGER CHECK (interval_ms >= 60000),
+  allow_followup INTEGER NOT NULL CHECK (allow_followup IN (0,1)),
+  CHECK ((repeat = 'once') = (interval_ms IS NULL))
+) STRICT;
+CREATE INDEX IF NOT EXISTS qq_next_wakeup ON qq_wakeups(next_at) WHERE next_at IS NOT NULL;
+
+-- Removing a cancelled task must leave its queued turn identifiable and inert.
+CREATE TABLE IF NOT EXISTS qq_wakeup_turns (
+  turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
+  wakeup_id INTEGER NOT NULL UNIQUE,
+  scheduled_at INTEGER NOT NULL
+) STRICT;
+
+-- Keep the original result across retries until this turn has settled.
+CREATE TABLE IF NOT EXISTS qq_wakeup_changes (
+  turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
+  fingerprint TEXT NOT NULL,
+  result_json TEXT NOT NULL CHECK (json_valid(result_json))
+) STRICT;
+
 -- A single explicit command can have at most one external management effect.
 -- A missing response is an uncertain outcome, never a reason to dispatch again.
 CREATE TABLE IF NOT EXISTS qq_admin_effects (

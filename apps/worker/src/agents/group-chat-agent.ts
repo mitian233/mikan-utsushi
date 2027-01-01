@@ -11,8 +11,9 @@ import {
   resolveTurnImages, scheduleImageDescriptions, type TurnImage,
 } from "./turn-images";
 import { initializeSchema } from "./schema";
-import { applyGroupState } from "./group-state";
+import { applyGroupState, botRemoved } from "./group-state";
 import { canAnnounceJoin, joinReminder, reminderMessages } from "./join-reminders";
+import { canSendWakeup, enqueueWakeups, nextWakeup, settleWakeup, wakeupForTurn, wakeupInstruction } from "./wakeups";
 import { PiRuntime } from "./pi-runtime";
 import { MemoryToolRuntime } from "./tool-runtime";
 import { parseStoryMcpConfig } from "./story-tools";
@@ -26,7 +27,7 @@ interface MessageRow extends Record<string,string|number|null> {
   id:number; direction:"inbound"|"outbound"; status:ContextMessage["status"];
   text:string|null; images_json:string; qq_details_json:string|null; user_id:string|null; username:string|null;
   platform_message_id:string|null; reply_required:number; reply_to_message_id:string|null; quote_reference_id:string|null;
-  platform_timestamp:number|null;
+  platform_timestamp:number|null; created_at:number;
 }
 interface TurnRow extends Record<string,string|number|null> {
   id:number; status:string; attempt_count:number; retry_at:number|null;
@@ -90,6 +91,10 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         event.eventId, JSON.stringify(event.summary));
       if (inserted.rowsWritten) sql.exec(`DELETE FROM qq_context_events WHERE rowid IN
         (SELECT rowid FROM qq_context_events ORDER BY rowid DESC LIMIT -1 OFFSET 20)`);
+      if (event.chatKind === "group" && event.summary.type === "GROUP_DEL_ROBOT" && botRemoved(sql)) {
+        sql.exec("DELETE FROM qq_wakeups");
+        return true;
+      }
       if (!application || !canAnnounceJoin(sql)) return false;
       const turn = sql.exec<{id:number}>("INSERT INTO qq_turns(status,created_at) VALUES('queued',?) RETURNING id", Date.now()).one();
       sql.exec("INSERT INTO qq_join_reminder_turns(turn_id,auto_approved) VALUES(?,?)", turn.id, event.summary.auto_approved ? 1 : 0);
@@ -119,13 +124,29 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
   async flushPending(_payload?:unknown,schedule?:Schedule<unknown>):Promise<void> {
     await this.lifecycle.start();
     if (schedule) await this.cancelSchedule(schedule.id);
-    this.ctx.storage.transactionSync(()=>{
-      const sql=this.ctx.storage.sql;
-      const messages=sql.exec<{id:number}>("SELECT id FROM qq_messages WHERE status='pending' ORDER BY id").toArray();
-      if (!messages.length) return;
-      const turn=sql.exec<{id:number}>("INSERT INTO qq_turns(status,created_at) VALUES('queued',?) RETURNING id",Date.now()).toArray()[0]!;
-      for (let position=0;position<messages.length;position++) sql.exec("UPDATE qq_messages SET status='batched',turn_id=?,batch_position=? WHERE id=? AND status='pending'",turn.id,position,messages[position]!.id);
+    this.ctx.storage.transactionSync(() => this.batchPending());
+    await this.arrangeWork();
+  }
+
+  private batchPending(): void {
+    const sql=this.ctx.storage.sql;
+    const messages=sql.exec<{id:number}>("SELECT id FROM qq_messages WHERE status='pending' ORDER BY id").toArray();
+    if (!messages.length) return;
+    const turn=sql.exec<{id:number}>("INSERT INTO qq_turns(status,created_at) VALUES('queued',?) RETURNING id",Date.now()).one();
+    for (let position=0;position<messages.length;position++) sql.exec("UPDATE qq_messages SET status='batched',turn_id=?,batch_position=? WHERE id=? AND status='pending'",turn.id,position,messages[position]!.id);
+  }
+
+  async wakeScheduled(_payload?: unknown, schedule?: Schedule<unknown>): Promise<void> {
+    await this.lifecycle.start();
+    if (this.agentIdentity().chatKind !== "group") return;
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql, now = Date.now();
+      if ((nextWakeup(sql) ?? Infinity) > now) return;
+      // Keep messages (especially cancellations) received before this tick ahead of it.
+      this.batchPending();
+      enqueueWakeups(sql, now);
     });
+    if (schedule) await this.cancelSchedule(schedule.id);
     await this.arrangeWork();
   }
 
@@ -137,14 +158,19 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       const queued=!active && sql.exec("SELECT id FROM qq_turns WHERE status='queued' ORDER BY id LIMIT 1").toArray().length > 0;
       const cleanup=sql.exec("SELECT turn_id FROM qq_attempts WHERE settled_at IS NOT NULL AND input_snapshot_json IS NOT NULL AND turn_id IN (SELECT id FROM qq_turns WHERE status IN ('completed','failed')) LIMIT 1").toArray().length > 0;
       const schedules=await this.listSchedules();
-      const arm=async(callback:"flushPending"|"wakeProcessor",at:number|undefined)=>{
+      const arm=async(callback:"flushPending"|"wakeProcessor"|"wakeScheduled",at:number|undefined)=>{
         const existing=schedules.filter(schedule=>schedule.callback === callback);
         if (at === undefined) {for (const schedule of existing) await this.cancelSchedule(schedule.id);return;}
-        if (existing.length && existing[0]!.time*1000 <= at) return;
+        if (existing.length === 1 && (callback === "wakeScheduled" ? existing[0]!.time*1000 === at : existing[0]!.time*1000 <= at)) return;
         for (const schedule of existing) await this.cancelSchedule(schedule.id);
         await this.schedule(new Date(Math.max(Date.now(),at)),callback,{}, {idempotent:true});
       };
       await arm("flushPending",pending ? pending.created_at+2000 : undefined);
+      if (this.agentIdentity().chatKind === "group") {
+        const next = nextWakeup(sql);
+        // The SDK stores whole seconds. Round up so a callback cannot fire early.
+        await arm("wakeScheduled", next === undefined ? undefined : Math.ceil(next / 1000) * 1000);
+      }
       let wake:number|undefined;
       if (active?.status === "retry_wait") wake=active.retry_at!;
       else if (active) {
@@ -227,7 +253,8 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
           this.settleTurn(turn,completed);
           continue;
         }
-        if (joinReminder(sql, turn.id) && !canAnnounceJoin(sql)) {
+        if ((joinReminder(sql, turn.id) && !canAnnounceJoin(sql)) ||
+            (wakeupForTurn(sql, turn.id) && !canSendWakeup(sql, turn.id))) {
           this.settleTurn(turn, this.ctx.storage.transactionSync(() => recordTurnFinish(sql, turn.id)));
           continue;
         }
@@ -258,6 +285,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
     this.ctx.storage.transactionSync(()=>{
       const sql=this.ctx.storage.sql,now=Date.now();
       const reminder = joinReminder(sql, turn.id);
+      const wakeup = wakeupForTurn(sql, turn.id);
       const rows=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE turn_id=? AND direction='inbound' ORDER BY batch_position",turn.id).toArray();
       const speakerId = rows[0]?.user_id ?? null;
       // Reuse a text fallback across business retries too. Retrying a failed
@@ -267,7 +295,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         turn.id, turn.attempt_count,
       ).toArray()[0] : undefined;
       const snapshot = reminder ? JSON.stringify(reminderMessages(sql, reminder.auto_approved === 1))
-        : fallback?.input_snapshot_json ?? JSON.stringify(this.chatSnapshot(rows, config));
+        : fallback?.input_snapshot_json ?? JSON.stringify(this.chatSnapshot(rows, config, wakeup && wakeupInstruction(wakeup)));
       const reply=rows.find(row=>row.reply_required === 1) ?? (this.agentIdentity().chatKind === "c2c" ? rows[0] : undefined),attempt=turn.attempt_count+1;
       sql.exec("UPDATE qq_turns SET status='active',attempt_count=?,retry_at=NULL,error_code=NULL WHERE id=?",attempt,turn.id);
       sql.exec(`INSERT INTO qq_attempts(turn_id,attempt,request_id,started_at,deadline_at,model,max_rounds,vision_enabled,context_limit,speaker_id,reply_to_message_id,quote_reference_id,input_snapshot_json)
@@ -276,7 +304,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
     });
   }
 
-  private chatSnapshot(rows: MessageRow[], config: Pick<RuntimeConfig, "visionEnabled" | "contextMessageLimit">) {
+  private chatSnapshot(rows: MessageRow[], config: Pick<RuntimeConfig, "visionEnabled" | "contextMessageLimit">, scheduledInstruction?: string) {
     const sql = this.ctx.storage.sql;
     const speakerId = rows[0]?.user_id ?? null;
     const history = sql.exec<MessageRow & { describing: number }>(
@@ -304,6 +332,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       chatKind: this.agentIdentity().chatKind,
       characterCard: DEFAULT_CHARACTER_CARD,
       preloadedMemories,
+      scheduledInstruction,
       followUpImages: followUp ? immediatePictures(sql, speakerId) : [],
       turnMessages: rows.map((row, index) => {
         const message = toContextMessage(row);
@@ -374,7 +403,10 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       if (!termination && this.env.TURN_DEBUG_ENABLED === "true" && turn.attempt_count > 0) sql.exec("INSERT INTO qq_turn_debug(turn_id,attempt,round,event,payload_json,created_at) VALUES(?,?,0,'turn_error',?,?)",turn.id,turn.attempt_count,JSON.stringify({code:errorCode}),now);
       if (termination) scheduleImageDescriptions(sql, turn.id, now);
       else if (delay === null) discardPendingImages(sql, turn.id);
-      if (termination || delay === null) this.cleanupVisibleMessages(turn.id);
+      if (termination || delay === null) {
+        settleWakeup(sql, turn.id);
+        this.cleanupVisibleMessages(turn.id);
+      }
     });
   }
 
@@ -411,6 +443,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
     if (config && !this.qqClient) this.qqClient=new QQBotClient({appId:config.qqAppId,appSecret:config.qqAppSecret,apiBase:config.qqApiBase,tokenUrl:config.qqTokenUrl});
     const story = parseStoryMcpConfig(this.env.STORY_MCP_URL, this.env.STORY_MCP_TOKEN);
     return new MemoryToolRuntime(this.ctx.storage.sql, {
+      onWakeupsChanged: () => this.arrangeWork(),
       exaApiKey: config?.exaApiKey,
       qqClient: this.qqClient,
       storyMcp: story && createStoryMcpCaller(story),
@@ -436,5 +469,6 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
 function toContextMessage(row:MessageRow):ContextMessage {
   const images = JSON.parse(row.images_json) as TurnImage[];
   return {id:String(row.id),direction:row.direction,status:row.status,text:row.text,images,userId:row.user_id,username:row.username,
-    replyRequired:row.reply_required === 1,timestamp:row.platform_timestamp};
+    replyRequired:row.reply_required === 1,
+    timestamp:row.platform_timestamp ?? (row.direction === "outbound" ? row.created_at : null)};
 }

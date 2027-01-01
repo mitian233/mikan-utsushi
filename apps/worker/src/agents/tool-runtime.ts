@@ -6,6 +6,8 @@ import { readWeb } from "@mikan-utsushi/web-tools";
 import { queryQQContext } from "./qq-context";
 import { canSendAnnouncement, containsMassMention, executeAdminAction, refreshPermissions, type QQContextClient } from "./group-admin";
 import { canAnnounceJoin, joinReminder } from "./join-reminders";
+import { withoutTimeMarkers } from "./message-time";
+import { canSendWakeup, isWakeupAction, manageWakeups, wakeupForTurn, wakeupToolAllowed } from "./wakeups";
 import type { ToolExecutionContext, ToolExecutionResult, ToolRuntime } from "./runtime-types";
 import { isStoryTool, parseStoryArguments, type StoryToolCaller, type StoryToolName } from "./story-tools";
 
@@ -155,7 +157,7 @@ export const SEND_MESSAGE_TOOL_DEFINITION: ModelToolDefinition = {
       properties: {
         content: {
           type: "string", minLength: 1, maxLength: 200,
-          description: "要发给对方的最终台词。用角色本人的自然口语直接说出；消化工具结果后再转述，不要照搬报告、清单或客服腔。",
+          description: "要发给对方的最终台词，不要照抄内部时间标签。用角色本人的自然口语直接说出。消化工具结果后再转述，不要照搬报告、清单或客服腔。",
         },
       },
     },
@@ -201,6 +203,7 @@ export const WEB_TOOL_DEFINITIONS: ModelToolDefinition[] = [
 ];
 
 export interface WebToolRuntimeOptions {
+  onWakeupsChanged?: () => Promise<void>;
   storyMcp?: StoryToolCaller;
   exaClient?: ExaSearchClient;
   readWebFn?: typeof readWeb;
@@ -259,6 +262,7 @@ const CONVERSATION_SEARCH_DEFAULT_LIMIT = 30;
 const CONVERSATION_SEARCH_MAX_LIMIT = 30;
 
 const AUDIT_TOOL_NAMES: Record<string,true> = {
+  schedule_wakeup: true, list_wakeups: true, cancel_wakeup: true,
   memory_search:true, memory_write:true, memory_update:true, memory_delete:true,
   conversation_search:true, qq_context:true, search_web:true, read_web:true, send_message:true, finish_turn:true,
   recall_story: true, recall_style_examples: true,
@@ -280,6 +284,9 @@ function stringLength(value: unknown): number | undefined {
 }
 
 const AUDIT_ARGUMENT_KEYS: Record<string, readonly string[]> = {
+  schedule_wakeup: ["time","delay_seconds","trigger","repeat","interval_seconds"],
+  list_wakeups: ["after_id"],
+  cancel_wakeup: ["id"],
   memory_search: ["query", "scope"],
   memory_write: ["content", "scope", "source_message_id"],
   memory_update: ["id", "content"],
@@ -400,6 +407,7 @@ function boundedAuditText(value: string): string {
 }
 
 export class MemoryToolRuntime implements ToolRuntime {
+  private readonly onWakeupsChanged?: () => Promise<void>;
   private readonly storyMcp?: StoryToolCaller;
   private readonly exaClient?: ExaSearchClient;
   private readonly readWebFn: typeof readWeb;
@@ -408,6 +416,7 @@ export class MemoryToolRuntime implements ToolRuntime {
   private readonly sending = new Set<string>();
 
   constructor(private readonly sql: SqlStorage, options: WebToolRuntimeOptions = {}) {
+    this.onWakeupsChanged = options.onWakeupsChanged;
     this.storyMcp = options.storyMcp;
     this.exaClient = options.exaClient ?? (options.exaApiKey ? new ExaSearchClient({ apiKey: options.exaApiKey }) : undefined);
     this.readWebFn = options.readWebFn ?? readWeb;
@@ -464,6 +473,10 @@ export class MemoryToolRuntime implements ToolRuntime {
       const args = parseArguments(call);
       const name = call.function.name;
       const reminder = joinReminder(this.sql, context.turnId);
+      const wakeup = wakeupForTurn(this.sql, context.turnId);
+      if (wakeup && !wakeupToolAllowed(wakeup, name)) {
+        return { content: JSON.stringify({ error: "wakeup_tool_unavailable" }) };
+      }
       if (reminder && name !== "send_message" && name !== "finish_turn") {
         return { content: JSON.stringify({ error: "reminder_tool_unavailable" }) };
       }
@@ -492,7 +505,21 @@ export class MemoryToolRuntime implements ToolRuntime {
             typeof value === "object" && value !== null && "error" in value ? "failed" : "completed",JSON.stringify(value),Date.now());
           return value;
         });
-      } else if (name === "send_message") result = await this.sendMessage(args,context,!!reminder);
+      } else if (isWakeupAction(name)) {
+        const fingerprint = await hashAuditIdentifier(JSON.stringify([name, Object.keys(args).sort().map(k => [k, args[k]])]));
+        const change = this.transaction(() => {
+          this.assertActive(context);
+          return manageWakeups(this.sql, name, args, context, fingerprint);
+        });
+        if (name !== "list_wakeups" && !("error" in change)) {
+          try { await this.onWakeupsChanged?.(); }
+          catch {
+            // The change is durable. Settlement and startup both rebuild the timer.
+            return { content: JSON.stringify({ ...change, schedule_pending: true }) };
+          }
+        }
+        result = change;
+      } else if (name === "send_message") result = await this.sendMessage(args,context,wakeup ? "wakeup" : reminder ? "join" : undefined);
       else if (isStoryTool(name)) result = await this.recallStory(name, args, context);
       else if (name === "qq_context") {
         result = await queryQQContext(this.sql, this.qqClient, args, context);
@@ -512,8 +539,11 @@ export class MemoryToolRuntime implements ToolRuntime {
     }
   }
 
-  private async sendMessage(args: Record<string,unknown>, context: ToolExecutionContext, reminder: boolean): Promise<SendMessageResult> {
-    const content = requiredString(args,"content");
+  private async sendMessage(args: Record<string,unknown>, context: ToolExecutionContext, reminder?: "join" | "wakeup"): Promise<SendMessageResult> {
+    const raw = requiredString(args,"content");
+    // An all-member announcement must match the authorized text byte for byte.
+    const content = context.chatKind === "group" && containsMassMention(raw) ? raw : withoutTimeMarkers(raw);
+    if (!content.trim()) throw new Error("content must be a non-empty string");
     if (Array.from(content).length > 200) throw new Error("content must not exceed 200 characters");
     if (Object.keys(args).some(key => key !== "content")) throw new Error("send_message accepts only content");
     const payloadHash = await hashAuditIdentifier(JSON.stringify({content,replyTo:context.requiredReplyToMessageId ?? null,quoteTo:context.requiredQuoteReferenceId ?? null}));
@@ -529,7 +559,7 @@ export class MemoryToolRuntime implements ToolRuntime {
     }
     const massMention = context.chatKind === "group" && containsMassMention(content);
     if (massMention) {
-      if (reminder) return { error: "qq_permission_denied", next: "finish_turn" };
+      if (reminder || content !== raw) return { error: "qq_permission_denied", next: "finish_turn" };
       const preview = await executeAdminAction(this.sql, this.qqClient, "at_all_members", context);
       this.assertActive(context);
       if (preview.content !== content || !canSendAnnouncement(this.sql, context)) {
@@ -537,7 +567,10 @@ export class MemoryToolRuntime implements ToolRuntime {
       }
     }
     const sequence = this.sql.exec<{n:number}>("SELECT COALESCE(MAX(sequence),0)+1 AS n FROM qq_deliveries WHERE turn_id=?",context.turnId).toArray()[0]!.n;
-    if (reminder && (sequence > 1 || !canAnnounceJoin(this.sql))) {
+    const reminderAllowed = () => reminder === "wakeup"
+      ? context.chatKind === "group" && canSendWakeup(this.sql, context.turnId)
+      : canAnnounceJoin(this.sql);
+    if (reminder && (sequence > 1 || !reminderAllowed())) {
       this.transaction(() => recordTurnFinish(this.sql, context.turnId));
       return { error: "reminder_unavailable", next: "finish_turn" };
     }
@@ -557,7 +590,7 @@ export class MemoryToolRuntime implements ToolRuntime {
       try { result = await this.qqClient.sendText({scope:context.chatKind!,targetId:context.chatId!,sequence,
         ...(context.requiredReplyToMessageId ? {replyTo:context.requiredReplyToMessageId} : {}),
         ...(context.requiredQuoteReferenceId ? {quoteTo:context.requiredQuoteReferenceId} : {})},content,context.signal,
-        massMention ? () => canSendAnnouncement(this.sql, context) : undefined); }
+        massMention ? () => canSendAnnouncement(this.sql, context) : reminder ? reminderAllowed : undefined); }
       catch { result = {outcome:"unknown",reason:context.signal.aborted ? "timeout" : "transport"}; }
       this.transaction(() => {
         const now = Date.now();

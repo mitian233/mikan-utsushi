@@ -57,6 +57,8 @@ The callback body is always read as raw bytes before verification. Web content a
 
 ### QQ context
 
+Chat requests show each incoming message's time in UTC+08:00. QQ's timestamp takes precedence, with receipt time used when a new event has no usable timestamp. Older rows without a timestamp stay unmarked. A separate line before each historical assistant reply gives its delivery confirmation time, leaving the reply itself unchanged. Each model call gets a fresh clock at the end of the request. Scheduled turns also show their intended time. These labels stay out of stored chat text. The sending tool removes copied clock labels while preserving ordinary time references and the exact-match rule for group-wide announcements.
+
 `qq_context` is one model tool. Calling it with `{}` or `{"action":"list"}` returns the descriptions of actions for this conversation. A named action works on the first call as well. Discovery, message details and recent notifications use local data. Remote queries use fixed QQ routes with the conversation identity supplied by the active Agent. The model cannot select another group or private conversation. All results are untrusted and only `send_message` can post to QQ.
 
 | Scope | Actions |
@@ -76,6 +78,14 @@ The model selects an action. The latest signed, directly addressed command deter
 The current batch retains filtered attachment, reference, mention, card and nudge details in `qq_messages.qq_details_json` through retries. A completed or failed turn clears that column. Verified group push settings, receive scope, role, permissions and subscription changes update `qq_group_state` by timestamp without creating chat messages, recent events or model turns. Initialization moves any earlier setting summaries out of `qq_context_events`. Other optional notifications occupy at most 20 recent summary slots per conversation. Only group managers can retrieve join request summaries.
 
 Join reminders default to off. The latest authorized message must explicitly request the selected value. The setting survives restarts, and replaying a turn cannot toggle it twice. A join request receipt in `qq_events` prevents repeats after its summary expires. When enabled and no QQ prohibition on proactive sending is known, a new application queues an isolated turn marked in `qq_join_reminder_turns`. Its input contains automatic approval status and a recent reminder count, without applicant details, chat history or memories. The only allowed actions are `finish_turn` and one terminal `send_message` attempt. The runtime checks the switches again before generation and before sending. Skipped requests are never replayed. See the [event selection guide](deployment.md#按功能选择-qq-事件).
+
+### Scheduled group wakeups
+
+The group Agent owns `schedule_wakeup`, `list_wakeups` and `cancel_wakeup`. A task in `qq_wakeups` stores its creator, short trigger, next time and repeat settings. `qq_wakeup_changes` records one successful change across attempts until the originating turn settles. The earliest deadline drives a single `wakeScheduled` callback, rebuilt on startup from SQLite. The Agents SDK manages the underlying alarm.
+
+The callback batches any pending chat before queuing due reminders. It advances each deadline and inserts at most one outstanding `qq_wakeup_turns` row per task in the same transaction. Cancelling removes the task while retaining the queued marker until settlement, so a stale turn cannot run as ordinary chat. Missed repetitions coalesce. A current removal notification retires this group's tasks.
+
+At execution, the Agent reads the latest visible group history and group memory. The trigger is separate from chat messages. The runtime permits only a single terminal `send_message` or `finish_turn`, plus one optional one-shot follow-up for explicitly delegated requests. The follow-up inherits the original owner and cannot delegate again. The Agent checks proactive permissions before generation and at dispatch. See [usage and QQ event settings](deployment.md#群聊定时提醒).
 
 ## Persistence boundary
 

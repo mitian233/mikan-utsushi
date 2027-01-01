@@ -11,6 +11,7 @@ Cloudflare Workers + Agents + Pi Durable QQ 群聊/C2C 聊天伙伴运行时。�
 - `send_message({content})` 发送后继续执行，用独立的 `finish_turn({})` 结束回合；每轮最多三个发送名额，逐条持久化序号与收据。普通 assistant 文本不发送并触发纠正；发送/结束与其他工具混合的响应整轮拒绝。
 - 支持图片识别、图片描述搜索、隔离 Memory、Exa `search_web` 和受限 direct-fetch `read_web`。
 - 群聊和私聊可选用 Story MCP，通过 `recall_story` 回忆凛世的剧情，通过 `recall_style_examples` 参考说话方式。
+- [群聊定时提醒](docs/deployment.md#群聊定时提醒)支持指定时间、延迟、每天、每周和固定间隔。在群里 @ 机器人说「明天晚上八点提醒大家讨论周末出游计划」。到点后，机器人结合那时的群聊和群记忆自行措辞，只发到原群。
 - `qq_context({})` 列出当前会话可用的操作，也能直接用 `qq_context({"action":"group_announcements"})` 查群公告，或在私聊用 `qq_context({"action":"user_info"})` 查好友资料。
 - 群推送开关、角色、权限等变更只更新本群状态，不写入聊天记录或调用模型。入群申请提醒默认关闭。群主或管理员可以在群里对机器人说「开启入群申请提醒」或「关闭入群申请提醒」。开启后由机器人逐条决定是否提醒和怎么说。所需推送见[按功能选择 QQ 事件](docs/deployment.md#按功能选择-qq-事件)。
 - 群主或管理员可 @ 机器人禁言、解禁、移除成员、撤回引用的消息、审批入群申请、移出黑名单或通知全体成员。机器人按本群已保存的身份和授权执行。详见[群管理指令](docs/deployment.md#群管理指令)。
@@ -18,6 +19,13 @@ Cloudflare Workers + Agents + Pi Durable QQ 群聊/C2C 聊天伙伴运行时。�
 - 旧库升级保留现存聊天、Memory、事件去重与发送屏障；未执行批次和业务重试继续处理，无 Pi 检查点的旧 running 任务标记为 `legacy_interrupted`，不自动重放副作用。
 
 Pi 依赖固定为 `@earendil-works/pi-durable`、`pi-ai`、`pi-schema`、`chord` 的 `1.11.0`（对应 Cloudflare `agents@0.38.1` 支持的最新 Pi 版本），SDK 仍为 Experimental。每次尝试持久保存 120 秒绝对期限与 `MODEL_MAX_ROUNDS`（默认 6）；重启恢复原任务，不重置期限或逻辑轮数。
+
+## 二次开发注意事项
+
+> [!WARNING]
+> **本项目针对 QQ 聊天场景，默认使用东八区（UTC+08:00）。** 模型看到的发言时间、当前时间和提醒计划时间都按东八区显示。用户说「明天晚上八点」且未指定时区时，机器人也按东八区理解。更换聊天平台或服务器所在地不会自动改变这个默认值。
+
+接入其他聊天软件或工具时，请先确认新平台传来的消息时间是否包含时区，再按目标用户或群聊的时区同步调整[时间显示和回复中的标签清理](apps/worker/src/agents/message-time.ts)以及[模型理解提醒时间的规则](apps/worker/src/prompts/runtime-protocol.md)。如果目标地区实行夏令时，还要检查[重复提醒的计算方式](apps/worker/src/agents/wakeup-time.ts)。目前每天和每周分别按固定的 24 小时和 168 小时计算，夏令时切换后，提醒可能会提前或推迟一小时。
 
 ## 项目结构
 

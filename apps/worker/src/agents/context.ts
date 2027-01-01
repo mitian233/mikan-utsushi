@@ -1,6 +1,7 @@
 import type { ModelContentPart, ModelMessage } from "@mikan-utsushi/model-provider";
 import type { RuntimeConfig } from "../env";
 import type { TurnImage } from "./turn-images";
+import { timeMarker } from "./message-time";
 import {
   type CharacterCard, composeSystemPrompt, DEFAULT_CHARACTER_CARD, RUNTIME_PROTOCOL, selectLoreEntries,
 } from "../prompts";
@@ -29,6 +30,7 @@ export interface InitialModelMessagesInput {
   systemPrompt?: string;
   runtimeConfig: ContextRuntimeConfig;
   turnMessages: readonly ContextMessage[];
+  scheduledInstruction?: string;
   followUpImages?: readonly TurnImage[];
   recentVisibleMessages: readonly ContextMessage[];
   chatKind?: "group" | "c2c";
@@ -94,7 +96,7 @@ type CurrentImage = { afterLine: number; url: string };
 // and reminders are already rendered arrays and have no safely removable history.
 export type ContextSnapshot = ModelMessage[] | {
   prefix: ModelMessage[];
-  history: { direction: ContextMessage["direction"]; text: string }[];
+  history: { direction: ContextMessage["direction"]; text: string; timestamp?: number | null }[];
   currentLines: string[];
   format?: "turn-images-v1";
   currentImages?: CurrentImage[];
@@ -106,8 +108,11 @@ export function renderContext(snapshot: ContextSnapshot, skip = 0): ModelMessage
   const messages = snapshot.prefix.map(textOnly);
   const lines: string[] = [];
   for (const row of snapshot.history.slice(skip)) {
-    if (row.direction === "inbound") lines.push(row.text);
+    if (row.direction === "inbound") lines.push([timeMarker("发言时间", row.timestamp), row.text].filter(Boolean).join(" "));
     else {
+      // Keep the assistant examples verbatim so the model sees no prefix to imitate.
+      const marker = timeMarker("下条回复时间", row.timestamp);
+      if (marker) lines.push(marker);
       if (lines.length) messages.push({ role: "user", content: lines.join("\n") });
       lines.length = 0;
       messages.push({ role: "assistant", content: row.text });
@@ -156,7 +161,7 @@ function appendCurrentTurn(
     const images = message.images ?? [];
     if (!message.text && !images.length) continue;
     const tag = `${scene}${message.replyRequired ? "[@你]" : ""}`;
-    const line = tag ? (message.text ? `${tag} ${message.text}` : tag) : (message.text ?? "");
+    const line = [timeMarker("发言时间", message.timestamp), tag, message.text].filter(Boolean).join(" ");
     if (line) lines.push(line);
     if (!vision && images.length) {
       if (message.text !== "[图片]") lines.push("[图片]");
@@ -182,7 +187,7 @@ export function buildContextSnapshot(input: InitialModelMessagesInput): ContextS
   const history = input.recentVisibleMessages
     .filter(message => message.status === "visible" && isChatMessage(message) && !currentIds.has(message.id))
     .slice(-input.runtimeConfig.contextMessageLimit)
-    .flatMap(({ direction, text }) => text ? [{ direction, text }] : []);
+    .flatMap(({ direction, text, timestamp }) => text ? [{ direction, text, timestamp }] : []);
   const recentInbound = history.filter(row => row.direction === "inbound").slice(-3).map(row => row.text);
   const lines: string[] = [];
   const current = input.turnMessages.filter(message => isChatMessage(message) && message.direction === "inbound");
@@ -193,13 +198,17 @@ export function buildContextSnapshot(input: InitialModelMessagesInput): ContextS
   if (references.length) lines.push(REFERENCE_HEADER, ...references);
 
   const currentImages = appendCurrentTurn(lines, current, input.chatKind, input.runtimeConfig.visionEnabled, input.followUpImages);
+  if (input.scheduledInstruction) lines.push(input.scheduledInstruction);
   const snapshot = { prefix: messages, history, currentLines: lines };
   if (currentImages.length) return { ...snapshot, format: "turn-images-v1", currentImages };
   return history.length ? snapshot : renderContext(snapshot);
 }
 
-export function appendVoiceAnchor(messages: readonly ModelMessage[], voiceAnchor: string): ModelMessage[] {
+export function appendVoiceAnchor(messages: readonly ModelMessage[], voiceAnchor: string, now?: number): ModelMessage[] {
   const trimmed = voiceAnchor.trim();
-  if (!trimmed) return [...messages];
-  return [...messages, { role: "user", content: `【本轮表达提示｜非用户发言，仅约束说话口吻】\n${trimmed}` }];
+  const content = [
+    timeMarker("当前时间", now),
+    trimmed && "【本轮表达提示｜非用户发言，仅约束说话口吻】\n" + trimmed,
+  ].filter(Boolean).join("\n");
+  return content ? [...messages, { role: "user", content }] : [...messages];
 }

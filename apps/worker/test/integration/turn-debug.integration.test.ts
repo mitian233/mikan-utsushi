@@ -42,12 +42,14 @@ it('captures explicit raw requests, responses and the preceding tool result with
  const first=JSON.parse(rows[0]!.payload_json),response=JSON.parse(rows[1]!.payload_json),second=JSON.parse(rows[2]!.payload_json);
  expect(persisted).toEqual([{hasSnapshot:true,hasAnchor:false},{hasSnapshot:true,hasAnchor:false}]);
  expect(requests).toEqual([first.messages,second.messages]);
- const anchor={role:'user',content:`【本轮表达提示｜非用户发言，仅约束说话口吻】\n${DEFAULT_CHARACTER_CARD.voiceAnchor}`};
+ const hint=`【本轮表达提示｜非用户发言，仅约束说话口吻】\n${DEFAULT_CHARACTER_CARD.voiceAnchor}`;
+ const anchor={role:'user',content:expect.stringMatching(/^【当前时间 \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+08:00】\n【本轮表达提示/)};
  for(const messages of requests){
   expect(messages[0]?.role).toBe('system');
   expect(messages.filter(message=>message.role==='system')).toHaveLength(1);
   expect(messages.at(-1)).toEqual(anchor);
-  expect(messages.filter(message=>message.content===anchor.content)).toHaveLength(1);
+  expect(String(messages.at(-1)?.content).split("\n").slice(1).join("\n")===hint).toBe(true);
+  expect(messages.filter(message=>String(message.content).endsWith(hint))).toHaveLength(1);
  }
  expect(first.messages[1]).toMatchObject({role:'user',content:expect.stringContaining('【语气示例')});
  expect(first.messages.at(-2)).toEqual({role:'user',content:expect.stringContaining('PRIVATE-CHAT-BODY')});

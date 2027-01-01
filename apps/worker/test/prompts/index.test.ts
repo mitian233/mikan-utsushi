@@ -11,6 +11,19 @@ import {
  * conversation sees nothing at all.
  */
 describe("system prompt output contract", () => {
+  it("explains the clocks without teaching the model to timestamp its replies", () => {
+    for (const rule of ["发言时间", "下条回复时间", "当前时间", "计划时间", "不要模仿", "时间标签", "自然地说出时间"]) {
+      expect(RUNTIME_PROTOCOL.includes(rule), rule).toBe(true);
+    }
+  });
+
+  it("explains group wakeup management and distinguishes scheduled work from chat", () => {
+    for (const tool of ["schedule_wakeup", "list_wakeups", "cancel_wakeup"]) {
+      expect(RUNTIME_PROTOCOL.includes(tool)).toBe(true);
+    }
+    expect(RUNTIME_PROTOCOL.includes("定时唤醒")).toBe(true);
+  });
+
   it("names send_message as the outbound channel", () => {
     expect(SYSTEM_PROMPT).toContain("send_message");
   });

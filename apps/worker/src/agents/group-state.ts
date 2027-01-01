@@ -15,7 +15,7 @@ export function applyGroupState(sql: SqlStorage, event: QQContextEvent): boolean
   function put(key: string, value: unknown, at = timestamp): boolean {
     // QQ timestamps have second precision. A revocation wins a same-second tie.
     const revoke = (key === "member_role" && value === "member") ||
-      ((key.startsWith("permission:") || key === "allow_proactive_msg") && value === false);
+      ((key.startsWith("permission:") || key === "allow_proactive_msg" || key === "bot_in_group") && value === false);
     return sql.exec(`INSERT INTO qq_group_state(state_key,value_json,updated_at,event_id) VALUES(?,?,?,?)
       ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at,event_id=excluded.event_id
       WHERE excluded.updated_at > qq_group_state.updated_at
@@ -34,6 +34,11 @@ export function applyGroupState(sql: SqlStorage, event: QQContextEvent): boolean
   }
 
   switch (type) {
+    case "GROUP_ADD_ROBOT":
+    case "GROUP_DEL_ROBOT":
+      put("bot_in_group", type === "GROUP_ADD_ROBOT");
+      // Keep membership notifications available in recent_events as before.
+      return false;
     case "GROUP_MSG_RECEIVE":
     case "GROUP_MSG_REJECT":
       put("legacy_msg_enabled", type === "GROUP_MSG_RECEIVE");
@@ -117,6 +122,10 @@ export function readGroupState(sql: SqlStorage): Record<string, unknown> {
   if (Object.keys(admin).length && state.member_role !== "member") state.admin_permissions = admin;
   if (subscriptions.length) state.subscriptions = subscriptions;
   return state;
+}
+
+export function botRemoved(sql: SqlStorage): boolean {
+  return sql.exec("SELECT 1 FROM qq_group_state WHERE state_key='bot_in_group' AND value_json='false'").toArray().length > 0;
 }
 
 export function groupProactiveAllowed(sql: SqlStorage): boolean | undefined {

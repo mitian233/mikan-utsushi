@@ -32,7 +32,7 @@ describe("complete fresh group and C2C conversation flows",()=>{
     return fixtureCompletion([fixtureCall('finish_turn',{} ,'finish-next')]);
    }});
    agent.createToolRuntime=()=>new MemoryToolRuntime(sql,{transactionSync:fn=>state.storage.transactionSync(fn),exaClient:new ExaSearchClient({apiKey:'synthetic-exa',fetchFn:async()=>Response.json({results:[{title:'Current',url:'https://example.test',highlights:['answer']}]})}),readWebFn:async()=>({url:'https://example.test/source',contentType:'text/html',text:'PRIVATE-EXECUTION-MARKER',truncated:false,trust:'untrusted_web_content'}),qqClient:{sendText:async(target,content)=>{targets.push({...target,content});return {outcome:'sent',messageId:'confirmed-platform-id'};}}});
-   const message={...fixtureMessage('hello',kind,chatId),images:[{url:'https://image.example.test/cat.jpg'}],requiresReply:kind === 'group',quoteReferenceId:kind === 'group' ? 'REFIDX-platform' : undefined};
+   const message={...fixtureMessage('hello',kind,chatId),timestamp:Date.parse('2027-01-01T15:59:58Z'),images:[{url:'https://image.example.test/cat.jpg'}],requiresReply:kind === 'group',quoteReferenceId:kind === 'group' ? 'REFIDX-platform' : undefined};
    await agent.receiveMessage(message);await agent.flushPending();await agent.runTurn({turnId:'1'});
    expect(targets).toEqual([{scope:kind,targetId:chatId,content:'actual reply',sequence:1,replyTo:message.messageId,...(kind === 'group' ? {quoteTo:'REFIDX-platform'} : {})}]);
    expect(sql.exec('SELECT status,termination FROM qq_turns').toArray()).toEqual([{status:'completed',termination:'sent'}]);
@@ -45,6 +45,8 @@ describe("complete fresh group and C2C conversation flows",()=>{
    expect(sql.exec('SELECT input_snapshot_json FROM qq_attempts').toArray()).toEqual([{input_snapshot_json:null}]);
    expect(visionRequests).toBe(visionEnabled ? 1 : 0);
    expect(JSON.stringify(inputs[0]).includes('image_url')).toBe(visionEnabled);
+   const sentAt='【发言时间 2027-01-01T23:59:58+08:00】';
+   expect(JSON.stringify(inputs[0]).includes(`${sentAt} ${kind === 'group' ? '[群聊][@你]' : '[私聊]'} hello`)).toBe(true);
    expect(JSON.stringify(inputs[0])).not.toContain('spring-cat');
    expect(JSON.stringify(inputs[2])).not.toContain('image_url');
    expect(inputs[1]).toContainEqual(expect.objectContaining({role:'tool',tool_call_id:'read_web',content:'{"url":"https://example.test/source","contentType":"text/html","text":"PRIVATE-EXECUTION-MARKER","truncated":false,"trust":"untrusted_web_content"}'}));
@@ -52,6 +54,12 @@ describe("complete fresh group and C2C conversation flows",()=>{
    await agent.receiveMessage(fixtureMessage('next chat',kind,chatId));await agent.flushPending();await agent.runTurn({turnId:'2'});
    expect(targets).toHaveLength(1);
    expect(inputs[3]).toContainEqual({role:'assistant',content:'actual reply'});
+   const history=inputs[3]!, replyIndex=history.findIndex(m=>m.role==='assistant' && m.content==='actual reply');
+   const beforeReply=history[replyIndex-1]!;
+   expect(beforeReply.role).toBe('user');
+   expect(String(beforeReply.content).includes(`${sentAt} hello`)).toBe(true);
+   expect(/【下条回复时间 \d{4}-.+?\+08:00】$/.test(String(beforeReply.content))).toBe(true);
+   for(const input of inputs) expect(JSON.stringify(input).match(/【当前时间 \d{4}-/g)).toHaveLength(1);
    expect(JSON.stringify(inputs[3])).not.toContain('PRIVATE-EXECUTION-MARKER');
    expect(JSON.stringify(inputs[3])).not.toContain('image_url');
    expect(JSON.stringify(inputs[3]).includes('spring-cat')).toBe(visionEnabled);

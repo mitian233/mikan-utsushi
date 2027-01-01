@@ -15,6 +15,19 @@ const input: InitialModelMessagesInput = {
   turnMessages: [{ id: "4", direction: "inbound", status: "batched", text: "current", images: [{description:"current cat"}] }],
 };
 
+it("trims time annotations with their corresponding history entries", () => {
+  const snapshot = buildContextSnapshot({
+    ...input,
+    recentVisibleMessages: input.recentVisibleMessages.map((row, i) =>
+      ({ ...row, timestamp: Date.parse("2027-01-01T01:02:03Z") + i * 1000 })),
+  });
+  const fit = fitContext(JSON.parse(JSON.stringify(snapshot)), [], [], 4000);
+  expect(fit.removed).toBe(2);
+  const rendered = JSON.stringify(fit.messages);
+  expect(rendered).not.toMatch(/09:02:03|09:02:04|下条回复时间/);
+  expect(rendered).toContain("【发言时间 2027-01-01T09:02:05+08:00】 recent");
+});
+
 it("keeps whole recent messages, examples, references and the current image description", () => {
   const snapshot = buildContextSnapshot(input);
   const fit = fitContext(snapshot, [], [], 4000);

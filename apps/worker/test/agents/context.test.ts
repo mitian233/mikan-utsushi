@@ -10,6 +10,52 @@ const message = (id: number, text: string, overrides: Partial<ContextMessage> = 
 });
 
 describe("buildInitialModelMessages", () => {
+  it("preserves individual send times across midnight without adding labels to assistant examples or replies", () => {
+    const result = buildInitialModelMessages({
+      systemPrompt: "rules", chatKind: "group",
+      runtimeConfig: { visionEnabled: false, contextMessageLimit: 5 },
+      exampleDialogue: [[{ role: "user", content: "example" }, { role: "assistant", content: "answer" }]],
+      loreEntries: [{ id: "date", keywords: ["2027"], content: "unexpected lore from dates" }],
+      recentVisibleMessages: [
+        message(1, "last night", { timestamp: Date.parse("2027-01-01T15:59:58.456Z") }),
+        message(2, "goodnight", { direction: "outbound", timestamp: Date.parse("2027-01-01T15:59:59Z") }),
+        message(3, "today", { timestamp: Date.parse("2027-01-01T16:00:00Z") }),
+      ],
+      turnMessages: [
+        message(4, "first", { timestamp: Date.parse("2027-01-02T01:02:03Z") }),
+        message(5, "second", { timestamp: Date.parse("2027-01-02T01:02:04Z"), replyRequired: true }),
+      ],
+    });
+    expect(result.slice(1)).toEqual([
+      { role: "user", content: "【语气示例｜仅示范说话节奏，不是真实聊天记录】\nexample" },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "【发言时间 2027-01-01T23:59:58+08:00】 last night\n【下条回复时间 2027-01-01T23:59:59+08:00】" },
+      { role: "assistant", content: "goodnight" },
+      { role: "user", content: [
+        "【发言时间 2027-01-02T00:00:00+08:00】 today",
+        "【发言时间 2027-01-02T09:02:03+08:00】 [群聊] first",
+        "【发言时间 2027-01-02T09:02:04+08:00】 [群聊][@你] second",
+      ].join("\n") },
+    ]);
+  });
+
+  it("keeps a photo with its own time and omits invalid times from older messages", () => {
+    const result = buildInitialModelMessages({
+      systemPrompt: "rules", chatKind: "c2c",
+      runtimeConfig: { visionEnabled: true, contextMessageLimit: 5 },
+      recentVisibleMessages: [message(1, "legacy", { timestamp: null }), message(2, "older", { timestamp: NaN })],
+      turnMessages: [
+        message(3, "", { timestamp: Date.parse("2027-01-01T16:00:00Z"), images: [{ url: "https://image.example.test/photo" }] }),
+        message(4, "look", { timestamp: Date.parse("2027-01-01T16:00:01Z") }),
+      ],
+    });
+    expect(result[1]?.content).toEqual([
+      { type: "text", text: "legacy\nolder\n【发言时间 2027-01-02T00:00:00+08:00】 [私聊]\n[图片 1]" },
+      { type: "image_url", image_url: { url: "https://image.example.test/photo" } },
+      { type: "text", text: "【发言时间 2027-01-02T00:00:01+08:00】 [私聊] look" },
+    ]);
+  });
+
   it("uses the configured sliding window and keeps the newest messages", () => {
     const result = buildInitialModelMessages({
       chatKind: "group",
@@ -182,6 +228,9 @@ it("appends one trimmed voice hint after tool results without changing the input
   const empty = appendVoiceAnchor(messages, "  ");
   expect(empty).not.toBe(messages);
   expect(empty).toEqual(copy);
+  expect(appendVoiceAnchor(messages, "", Date.parse("2027-01-01T16:00:00Z"))).toEqual([
+    ...copy, { role: "user", content: "【当前时间 2027-01-02T00:00:00+08:00】" },
+  ]);
   expect(appendVoiceAnchor(messages, "  short  ")).toEqual([
     ...copy, { role: "user", content: "【本轮表达提示｜非用户发言，仅约束说话口吻】\nshort" },
   ]);

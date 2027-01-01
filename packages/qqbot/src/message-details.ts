@@ -25,6 +25,19 @@ function role(value: unknown) {
   if (value === "member" || value === "admin" || value === "owner") return value;
 }
 
+// Match complete QQ attachment lines only. Never validate a sliced URL.
+const imageLine = /^\[附件\d+\][ \t]+类型:图片[ \t]+文件名:(.{1,256}?)[ \t]+尺寸:.{1,64}?[ \t]+大小:.{1,64}?[ \t]+URL:(\S+)[ \t]*$/gm;
+
+function isQQDownload(url: string): boolean {
+  if (url.length > 4096 || !url.startsWith("https://multimedia.nt.qq.com.cn/download?")) return false;
+  if (/[^\x21-\x7e]|[#\\]|%(?![0-9a-f]{2})/i.test(url)) return false;
+  const params = new URL(url).searchParams;
+  for (const key of ["appid", "fileid", "rkey", "spec"]) {
+    if (params.getAll(key).length !== 1 || !params.get(key)?.trim()) return false;
+  }
+  return /^\d+$/.test(params.get("appid")!) && /^\d+$/.test(params.get("spec")!);
+}
+
 // No raw callback objects, signed attachment URLs or message_scene.ext tokens.
 export function messageDetails(
   data: Fields, group: boolean, onQuotedAttachments?: (attachments: unknown[]) => void,
@@ -77,6 +90,18 @@ export function messageDetails(
       }),
     });
   }
+  function elementContent(value: unknown, quoted: boolean): string | undefined {
+    if (typeof value !== "string") return;
+    if (quoted && onQuotedAttachments) {
+      for (const [, filename, url] of value.matchAll(imageLine)) {
+        if (url && isQQDownload(url)) onQuotedAttachments([{ filename, url, content_type: "image/*" }]);
+      }
+    }
+    // Redact signed links even in malformed records or ordinary forwarded text.
+    const safe = value.replace(/https?:\/\/\S+|\brkey=\S*/gi, link =>
+      /(?:^|[?&])rkey=|^https?:\/\/multimedia\.nt\.qq\.com\.cn\/download\?/i.test(link) ? "[图片链接]" : link);
+    return text(safe, 1024);
+  }
   function elements(value: unknown, depth: number, inQuote: boolean): Fields[] | undefined {
     return list(value, item => {
       if (depth >= 3 || remainingElements <= 0) {
@@ -87,7 +112,7 @@ export function messageDetails(
       const quoted = inQuote || item.message_type === 103;
       if (quoted && Array.isArray(item.attachments)) onQuotedAttachments?.(item.attachments.slice(0, 10));
       return present({
-        msg_idx: text(item.msg_idx), message_type: number(item.message_type), content: text(item.content, 1024),
+        msg_idx: text(item.msg_idx), message_type: number(item.message_type), content: elementContent(item.content, quoted),
         attachments: list(item.attachments, attachment), ark_data: card(item.ark_data),
         msg_elements: elements(item.msg_elements, depth + 1, quoted),
       });

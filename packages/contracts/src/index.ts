@@ -5,6 +5,7 @@ export type ChatKind = "group" | "c2c";
 export interface ImageReference {
   url: string;
   fileId?: string;
+  quoted?: true;
 }
 
 /** Filtered callback data available only until the current turn settles. */

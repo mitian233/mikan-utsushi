@@ -6,7 +6,8 @@ import { createPiModels, type PiCompletionClient } from "@mikan-utsushi/model-pr
 import { DEFAULT_CONTEXT_TOKEN_LIMIT } from "../env";
 import { DEFAULT_CHARACTER_CARD } from "../prompts";
 import { appendVoiceAnchor, type ContextSnapshot } from "./context";
-import { fitContext } from "./context-budget";
+import { fitContext, textOnly } from "./context-budget";
+import { rejectedImage } from "./describe-image";
 import { qqContextDefinition } from "./qq-context";
 import { mayInspectManagement } from "./group-admin";
 import { joinReminder } from "./join-reminders";
@@ -17,6 +18,8 @@ import { redactStoryCalls, redactStoryMessages, STORY_TOOL_DEFINITIONS } from ".
 
 const AttemptLink = defineDocFamily<{conversationId:number},number>({kind:"app.qq-attempt-link",version:1,scope:"session",family:true,initial:conversationId=>({conversationId}),checkpointWhen:()=>true});
 export const ORDINARY_TEXT_CONTINUATION="普通 assistant 文本没有发送到 QQ。要发送请调用 send_message({content})，已经发送成功的内容不要重复。需要的话继续使用工具，完成后调用 finish_turn({}) 结束本轮；不需要回应时直接调用 finish_turn。";
+const IMAGE_UNAVAILABLE = "【本轮图片无法读取，请仅根据文字回答，不要猜测图片内容。】";
+
 export interface PiRuntimeOptions {
   model: string;
   client: PiCompletionClient;
@@ -35,6 +38,7 @@ export class PiRuntime {
   private controller?: AbortController;
   private closed = false;
   private policyError?: string;
+  private imageUrls: string[] = [];
   private constructor(private readonly storage:DurableObjectStorage,private readonly options:PiRuntimeOptions) {}
 
   static async open(storage:DurableObjectStorage,options:PiRuntimeOptions):Promise<PiRuntime> {
@@ -42,14 +46,42 @@ export class PiRuntime {
     const qqTool = qqContextDefinition(options.identity.chatKind, true);
     const storyTools = options.runtime.storyEnabled ? STORY_TOOL_DEFINITIONS : [];
     const definitions = [...MEMORY_TOOL_DEFINITIONS, ...WEB_TOOL_DEFINITIONS, qqTool, ...storyTools, SEND_MESSAGE_TOOL_DEFINITION, FINISH_TURN_TOOL_DEFINITION];
-    const models = createPiModels({model:options.model,client:{complete:(input,signal)=>{
-      host.assertActive();
-      return options.client.complete(input,AbortSignal.any([signal,host.controller!.signal]));
+    const models = createPiModels({model:options.model,client:{complete:async(input,signal)=>{
+      const attempt = host.assertActive();
+      const combined = AbortSignal.any([signal,host.controller!.signal]);
+      try {
+        return await options.client.complete(input,combined);
+      } catch (error) {
+        combined.throwIfAborted();
+        if (!rejectedImage(error) || !input.messages.some(message => Array.isArray(message.content)
+          && message.content.some(part => part.type === "image_url"))) throw error;
+        host.assertActive();
+        const snapshot = JSON.parse(attempt.input_snapshot_json!) as ContextSnapshot;
+        if (Array.isArray(snapshot) || !snapshot.currentImages?.length) throw error;
+        // Persist the decision before retrying so tool continuations and a
+        // resumed generation never try the rejected URLs again.
+        const fallback = { ...snapshot, imagesUnavailable: true, currentImages: [], currentLines: [...snapshot.currentLines, IMAGE_UNAVAILABLE] };
+        attempt.input_snapshot_json = JSON.stringify(fallback);
+        storage.sql.exec("UPDATE qq_attempts SET input_snapshot_json=? WHERE turn_id=? AND attempt=? AND settled_at IS NULL",
+          attempt.input_snapshot_json, attempt.turn_id, attempt.attempt);
+        storage.sql.exec("DELETE FROM qq_image_fallbacks WHERE url IN (SELECT value FROM json_each(?))",
+          JSON.stringify(snapshot.currentImages.map(image => image.url)));
+        const messages = input.messages.map(message => {
+          const plain = textOnly(message);
+          return Array.isArray(message.content) ? { ...plain, content: plain.content + "\n" + IMAGE_UNAVAILABLE } : plain;
+        });
+        if (options.debugEnabled) host.debug("model_request", { ...input, messages: redactStoryMessages(messages), imageFallback: true }, host.rounds());
+        return options.client.complete({ ...input, messages }, combined);
+      }
     }},prepare:input=>{
       const attempt = host.assertActive();
       const round = host.rounds();
       if (round > attempt.max_rounds) { host.policyError="max_rounds"; throw new Error("Model round budget exhausted"); }
       const snapshot = JSON.parse(attempt.input_snapshot_json!) as ContextSnapshot;
+      if (!Array.isArray(snapshot) && snapshot.currentImages?.length) {
+        host.imageUrls = snapshot.currentImages.map(image => image.url);
+        if (hasDispatched(storage.sql, attempt.turn_id)) snapshot.currentImages = [];
+      }
       const placeholder = input.messages.findIndex(message=>message.role === "user");
       const tail = appendVoiceAnchor(input.messages.slice(placeholder + 1), options.voiceAnchor ?? DEFAULT_CHARACTER_CARD.voiceAnchor);
       const tools = joinReminder(storage.sql, attempt.turn_id) ? input.tools.filter(tool =>
@@ -159,7 +191,12 @@ export class PiRuntime {
 
   private debug(event:"model_request"|"model_response",payload:unknown,round:number):void {
     if (!this.options.debugEnabled || !this.active) return;
-    this.storage.sql.exec("INSERT INTO qq_turn_debug(turn_id,attempt,round,event,payload_json,created_at) VALUES(?,?,?,?,?,?)",this.active.turn_id,this.active.attempt,round,event,JSON.stringify(payload),Date.now());
+    const json = JSON.stringify(payload, (_, value) => {
+      if (typeof value !== "string") return value;
+      for (const url of this.imageUrls) value = value.replaceAll(url, "[图片链接]");
+      return value;
+    });
+    this.storage.sql.exec("INSERT INTO qq_turn_debug(turn_id,attempt,round,event,payload_json,created_at) VALUES(?,?,?,?,?,?)",this.active.turn_id,this.active.attempt,round,event,json,Date.now());
   }
 
   async runAttempt(attempt:AttemptRow):Promise<TurnExecutionResult> {
@@ -211,7 +248,7 @@ export class PiRuntime {
         return recordTurnFinish(this.storage.sql,attempt.turn_id);
       });
       return {hasSent:hasDispatched(this.storage.sql,attempt.turn_id),error:new Error(this.policyError ?? "runtime_failed")};
-    } finally {clearTimeout(timer);this.active=undefined;this.controller=undefined;this.conversationId=undefined;}
+    } finally {clearTimeout(timer);this.imageUrls=[];this.active=undefined;this.controller=undefined;this.conversationId=undefined;}
   }
 
   async close():Promise<void> {

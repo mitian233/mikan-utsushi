@@ -74,7 +74,7 @@ export function normalizeQQMessage(payload: QQWebhookPayload): ChatMessage | nul
   const qqDetails = messageDetails(data, group, attachments => {
     for (const image of normalizeImages(attachments)) {
       if (images.length - directCount >= 10) break;
-      if (!images.some(existing => existing.url === image.url)) images.push(image);
+      if (!images.some(existing => existing.url === image.url)) images.push({ ...image, quoted: true });
     }
   });
   const text = textValue(data.content) ?? (directCount ? undefined : messagePlaceholder(qqDetails));

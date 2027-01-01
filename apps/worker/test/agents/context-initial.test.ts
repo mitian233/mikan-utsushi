@@ -81,7 +81,7 @@ describe("buildInitialModelMessages", () => {
     ]);
   });
 
-  it("gates current QQ image URLs on visionEnabled", () => {
+  it("gates stored descriptions without fabricating image URLs", () => {
     const input = {
       systemPrompt: SYSTEM_PROMPT,
       chatKind: "group" as const,
@@ -91,7 +91,7 @@ describe("buildInitialModelMessages", () => {
           direction: "inbound" as const,
           status: "batched" as const,
           text: "look",
-          images: [{ url: "https://multimedia.nt.qq.com/image-1" }],
+          images: [{ description: "a small cat" }],
           username: "Mikan",
         },
       ],
@@ -107,13 +107,8 @@ describe("buildInitialModelMessages", () => {
       runtimeConfig: { visionEnabled: false, contextMessageLimit: 50 },
     });
 
-    expect(enabled).toContainEqual({
-      role: "user",
-      content: [
-        { type: "text", text: "[群聊] look" },
-        { type: "image_url", image_url: { url: "https://multimedia.nt.qq.com/image-1" } },
-      ],
-    });
-    expect(disabled.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image_url"))).toBe(false);
+    expect(enabled.at(-1)?.content).toBe("[群聊] look\n[图片描述 1] a small cat");
+    expect(disabled.at(-1)?.content).toBe("[群聊] look\n[图片]");
+    expect(JSON.stringify([enabled, disabled])).not.toContain("image_url");
   });
 });

@@ -51,6 +51,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS qq_one_active_turn ON qq_turns ((1))
   WHERE status IN ('active', 'retry_wait');
 CREATE INDEX IF NOT EXISTS qq_queued_turns ON qq_turns (id) WHERE status = 'queued';
 
+-- Only new, completed batches enqueue image work. Never sweep legacy signed URLs.
+CREATE TABLE IF NOT EXISTS qq_image_jobs (
+  turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
+  deadline_at INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS qq_join_reminder_turns (
   turn_id INTEGER PRIMARY KEY REFERENCES qq_turns(id),
   auto_approved INTEGER NOT NULL CHECK (auto_approved IN (0,1))
@@ -151,6 +157,19 @@ CREATE TABLE IF NOT EXISTS qq_messages (
 
 CREATE INDEX IF NOT EXISTS qq_pending_messages ON qq_messages (id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS qq_visible_messages ON qq_messages (created_at DESC, id DESC) WHERE status = 'visible';
+CREATE INDEX IF NOT EXISTS qq_visible_inbound_refs ON qq_messages (quote_reference_id)
+  WHERE direction='inbound' AND status='visible' AND quote_reference_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS qq_visible_inbound_ids ON qq_messages (platform_message_id)
+  WHERE direction='inbound' AND status='visible' AND platform_message_id IS NOT NULL;
+
+-- Empty captions get only the unused portion of the original image deadline.
+CREATE TABLE IF NOT EXISTS qq_image_fallbacks (
+  message_id INTEGER NOT NULL REFERENCES qq_messages(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  url TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, position)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS qq_memories (
   id TEXT PRIMARY KEY NOT NULL,

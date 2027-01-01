@@ -6,6 +6,10 @@ import { Agent, type FiberRecoveryContext, type Schedule } from "agents";
 import { parseRuntimeConfig, type Env, type RuntimeConfig } from "../env";
 import { DEFAULT_CHARACTER_CARD } from "../prompts";
 import { buildContextSnapshot, type ContextMessage } from "./context";
+import {
+  describeTurnImages, discardPendingImages, expireImageFallbacks, IMAGE_BUDGET_MS, immediatePictures, nextImageJob, PENDING_IMAGES,
+  resolveTurnImages, scheduleImageDescriptions, type TurnImage,
+} from "./turn-images";
 import { initializeSchema } from "./schema";
 import { applyGroupState } from "./group-state";
 import { canAnnounceJoin, joinReminder, reminderMessages } from "./join-reminders";
@@ -30,6 +34,7 @@ interface TurnRow extends Record<string,string|number|null> {
 
 export class GroupChatAgent extends Agent<Env,Record<string,never>> {
   private processing?:Promise<void>;
+  private describing?:Promise<void>;
   private host?:PiRuntime;
   private hostOpening?:Promise<PiRuntime>;
   private qqClient?:QQBotClient;
@@ -103,7 +108,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       sql.exec(`INSERT INTO qq_messages(direction,event_id,platform_message_id,status,user_id,username,text,images_json,qq_details_json,reply_required,reply_to_message_id,quote_reference_id,platform_timestamp,created_at)
         VALUES('inbound',?,?,'pending',?,?,?,?,?,?,?,?,?,?)`,message.eventId,message.messageId,message.userId,message.username ?? null,message.text ?? null,
         JSON.stringify(message.images ?? []),message.qqDetails ? JSON.stringify(message.qqDetails) : null,
-        message.requiresReply ? 1 : 0,message.requiresReply ? message.messageId : message.replyToMessageId ?? null,message.quoteReferenceId ?? null,message.timestamp,Date.now());
+        message.requiresReply ? 1 : 0,message.replyToMessageId ?? (message.requiresReply ? message.messageId : null),message.quoteReferenceId ?? null,message.timestamp,Date.now());
       return false;
     });
     // Failed scheduling leaves the durable event intact. Its redelivery repairs the wakeup.
@@ -146,10 +151,38 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         const deadline=sql.exec<{deadline_at:number}>("SELECT deadline_at FROM qq_attempts WHERE turn_id=? AND attempt=?",active.id,active.attempt_count).toArray()[0]?.deadline_at;
         wake=this.processing ? Math.min(deadline ?? Date.now(),Date.now()+30000) : Date.now();
       } else if (queued || cleanup) wake=Date.now();
+      // The watchdog is durable, but the chat processor never awaits an image request.
+      const images = nextImageJob(sql);
+      if (images) wake = Math.min(wake ?? Infinity, Date.now() + 30_000);
+      const expires = expireImageFallbacks(sql);
+      if (expires !== null) wake = Math.min(wake ?? Infinity, Math.ceil(expires / 1000) * 1000);
       await arm("wakeProcessor",wake);
+      if (images && !this.describing) {
+        const work = this.processImageJobs();
+        this.describing = work;
+        this.ctx.waitUntil(work.finally(() => { this.describing = undefined; }).then(() => this.arrangeWork()));
+      }
     });
     this.scheduling=work.catch(()=>{});
     return work;
+  }
+
+  private async processImageJobs(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    for (;;) {
+      const job = nextImageJob(sql);
+      if (!job) return;
+      let client: PiCompletionClient | undefined;
+      if (job.vision_enabled && job.deadline_at > Date.now()) {
+        try {
+          const config = this.getRuntimeConfig();
+          if (config.visionEnabled) client = this.createModelClient({ ...config, model: job.model });
+        } catch {
+          // A configuration change must not retain signed links or reopen the turn.
+        }
+      }
+      await describeTurnImages(sql, job, client);
+    }
   }
 
   async wakeProcessor(_payload?:unknown,schedule?:Schedule<unknown>):Promise<void> {
@@ -207,7 +240,10 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         }
         await this.arrangeWork();
         let outcome:TurnExecutionResult;
-        try {outcome=await this.executeTurn(String(turn.id));}
+        try {
+          this.resumePendingSnapshot(turn.id);
+          outcome=await this.executeTurn(String(turn.id));
+        }
         catch {outcome={hasSent:false,error:new Error("runtime_failed")};}
         this.settleTurn(turn,outcome);
         await this.arrangeWork();
@@ -223,39 +259,95 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
       const sql=this.ctx.storage.sql,now=Date.now();
       const reminder = joinReminder(sql, turn.id);
       const rows=sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE turn_id=? AND direction='inbound' ORDER BY batch_position",turn.id).toArray();
-      const history=reminder ? [] : sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE status='visible' ORDER BY created_at DESC,id DESC LIMIT ?",config.contextMessageLimit).toArray().reverse();
       const speakerId = rows[0]?.user_id ?? null;
-      const latestMemories = (scope: "group" | "user", ownerId: string) =>
-        sql.exec<{scope: "group" | "user"; content: string}>(
-          "SELECT scope_kind AS scope, content FROM qq_memories WHERE scope_kind=? AND owner_id=? ORDER BY updated_at DESC, id DESC LIMIT 3",
-          scope, ownerId,
-        ).toArray();
-      const preloadedMemories = reminder ? [] : latestMemories("group", "");
-      if (speakerId !== null) preloadedMemories.push(...latestMemories("user", speakerId));
-      const snapshot = reminder ? reminderMessages(sql, reminder.auto_approved === 1) : buildContextSnapshot({
-        runtimeConfig: config,
-        chatKind: this.agentIdentity().chatKind,
-        characterCard: DEFAULT_CHARACTER_CARD,
-        preloadedMemories,
-        turnMessages: rows.map(row => {
-          const message = toContextMessage(row);
-          // Hint at the attachment without preloading a quoted thread or card into the prompt.
-          const details: ChatMessage["qqDetails"] = row.qq_details_json ? JSON.parse(row.qq_details_json) : undefined;
-          const hint = messagePlaceholder(details);
-          if (hint && message.text && !message.text.includes(hint) &&
-              (details?.msg_elements || details?.ark_data || details?.nudge || !message.images?.length)) {
-            message.text = `${hint} ${message.text}`;
-          }
-          if (!config.visionEnabled && !message.text && message.images?.length) message.text = "[图片]";
-          return message;
-        }),
-        recentVisibleMessages: history.map(toContextMessage),
-      });
+      // Reuse a text fallback across business retries too. Retrying a failed
+      // text completion must not reintroduce rejected URLs from the inbox.
+      const fallback = turn.attempt_count ? sql.exec<{ input_snapshot_json: string }>(
+        "SELECT input_snapshot_json FROM qq_attempts WHERE turn_id=? AND attempt=? AND json_extract(input_snapshot_json,'$.imagesUnavailable')=1",
+        turn.id, turn.attempt_count,
+      ).toArray()[0] : undefined;
+      const snapshot = reminder ? JSON.stringify(reminderMessages(sql, reminder.auto_approved === 1))
+        : fallback?.input_snapshot_json ?? JSON.stringify(this.chatSnapshot(rows, config));
       const reply=rows.find(row=>row.reply_required === 1) ?? (this.agentIdentity().chatKind === "c2c" ? rows[0] : undefined),attempt=turn.attempt_count+1;
       sql.exec("UPDATE qq_turns SET status='active',attempt_count=?,retry_at=NULL,error_code=NULL WHERE id=?",attempt,turn.id);
       sql.exec(`INSERT INTO qq_attempts(turn_id,attempt,request_id,started_at,deadline_at,model,max_rounds,vision_enabled,context_limit,speaker_id,reply_to_message_id,quote_reference_id,input_snapshot_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,turn.id,attempt,`qq-turn:${turn.id}:attempt:${attempt}`,now,now+120000,config.model,config.modelMaxRounds,config.visionEnabled?1:0,config.contextMessageLimit,
-        speakerId,reply?.platform_message_id ?? null,reply?.quote_reference_id ?? null,JSON.stringify(snapshot));
+        speakerId,reply?.platform_message_id ?? null,reply?.quote_reference_id ?? null,snapshot);
+    });
+  }
+
+  private chatSnapshot(rows: MessageRow[], config: Pick<RuntimeConfig, "visionEnabled" | "contextMessageLimit">) {
+    const sql = this.ctx.storage.sql;
+    const speakerId = rows[0]?.user_id ?? null;
+    const history = sql.exec<MessageRow & { describing: number }>(
+      `SELECT m.*,j.turn_id IS NOT NULL AS describing FROM qq_messages m
+       LEFT JOIN qq_image_jobs j ON j.turn_id=m.turn_id
+       WHERE m.status='visible' ORDER BY m.created_at DESC,m.id DESC LIMIT ?`,
+      config.contextMessageLimit,
+    ).toArray().reverse();
+    const latestMemories = (scope: "group" | "user", ownerId: string) =>
+      sql.exec<{scope: "group" | "user"; content: string}>(
+        "SELECT scope_kind AS scope, content FROM qq_memories WHERE scope_kind=? AND owner_id=? ORDER BY updated_at DESC, id DESC LIMIT 3",
+        scope, ownerId,
+      ).toArray();
+    const preloadedMemories = latestMemories("group", "");
+    if (speakerId !== null) preloadedMemories.push(...latestMemories("user", speakerId));
+    const details = rows.map(row => row.qq_details_json ? JSON.parse(row.qq_details_json) as ChatMessage["qqDetails"] : undefined);
+    // A reference, a new attachment or multiple speakers supersede the
+    // implicit connection to the sender's previous batch.
+    const followUp = config.visionEnabled && speakerId && rows.every((row, index) =>
+      row.user_id === speakerId && row.text?.trim() && row.images_json === "[]" &&
+      (!row.reply_to_message_id || row.reply_to_message_id === row.platform_message_id) &&
+      !details[index]?.ref_msg_idx && !messagePlaceholder(details[index]));
+    return buildContextSnapshot({
+      runtimeConfig: config,
+      chatKind: this.agentIdentity().chatKind,
+      characterCard: DEFAULT_CHARACTER_CARD,
+      preloadedMemories,
+      followUpImages: followUp ? immediatePictures(sql, speakerId) : [],
+      turnMessages: rows.map((row, index) => {
+        const message = toContextMessage(row);
+        // Hint at the attachment without preloading a quoted thread or card into the prompt.
+        const detail = details[index];
+        if (config.visionEnabled) {
+          const replyId = row.reply_to_message_id !== row.platform_message_id ? row.reply_to_message_id : null;
+          message.images = resolveTurnImages(sql, row.id, message.images ?? [], detail?.ref_msg_idx, replyId);
+        }
+        const hint = messagePlaceholder(detail);
+        if (hint && message.text && !message.text.includes(hint) &&
+            (detail?.msg_elements || detail?.ark_data || detail?.nudge || !message.images?.length)) {
+          message.text = `${hint} ${message.text}`;
+        }
+        return message;
+      }),
+      recentVisibleMessages: history.map(row => {
+        const message = toContextMessage(row);
+        if (message.images?.length && config.visionEnabled) {
+          // The ordinary history only indicates presence. Current references
+          // and the immediate follow-up are resolved separately above.
+          if (row.describing && message.images.some(image => "url" in image)) {
+            message.text = [message.text, "[图片描述生成中]"].filter(Boolean).join(" ");
+          } else if (!message.text) message.text = "[历史图片]";
+        }
+        return message;
+      }),
+    });
+  }
+
+  private resumePendingSnapshot(turnId: number): void {
+    const sql = this.ctx.storage.sql;
+    const attempt = sql.exec<AttemptRow>(`SELECT * FROM qq_attempts
+      WHERE turn_id=? AND settled_at IS NULL AND input_snapshot_json=?`, turnId, PENDING_IMAGES).toArray()[0];
+    if (!attempt) return;
+    const config = this.getRuntimeConfig();
+    const visionEnabled = config.visionEnabled && attempt.vision_enabled === 1;
+    this.ctx.storage.transactionSync(() => {
+      if (!visionEnabled || Date.now() >= attempt.started_at + IMAGE_BUDGET_MS) discardPendingImages(sql, turnId);
+      const rows = sql.exec<MessageRow>("SELECT * FROM qq_messages WHERE turn_id=? AND direction='inbound' ORDER BY batch_position", turnId).toArray();
+      const snapshot = this.chatSnapshot(rows, { visionEnabled, contextMessageLimit: attempt.context_limit });
+      sql.exec(`UPDATE qq_attempts SET input_snapshot_json=?
+        WHERE turn_id=? AND attempt=? AND settled_at IS NULL AND input_snapshot_json=?`,
+        JSON.stringify(snapshot), turnId, attempt.attempt, PENDING_IMAGES);
     });
   }
 
@@ -280,6 +372,8 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
         sql.exec("UPDATE qq_messages SET status='failed',qq_details_json=NULL WHERE turn_id=? AND direction='inbound' AND status='batched'",turn.id);
       }
       if (!termination && this.env.TURN_DEBUG_ENABLED === "true" && turn.attempt_count > 0) sql.exec("INSERT INTO qq_turn_debug(turn_id,attempt,round,event,payload_json,created_at) VALUES(?,?,0,'turn_error',?,?)",turn.id,turn.attempt_count,JSON.stringify({code:errorCode}),now);
+      if (termination) scheduleImageDescriptions(sql, turn.id, now);
+      else if (delay === null) discardPendingImages(sql, turn.id);
       if (termination || delay === null) this.cleanupVisibleMessages(turn.id);
     });
   }
@@ -340,7 +434,7 @@ export class GroupChatAgent extends Agent<Env,Record<string,never>> {
 }
 
 function toContextMessage(row:MessageRow):ContextMessage {
-  const images=(JSON.parse(row.images_json) as unknown[]).filter((value):value is {url:string}=>typeof value === "object" && value !== null && "url" in value && typeof value.url === "string");
+  const images = JSON.parse(row.images_json) as TurnImage[];
   return {id:String(row.id),direction:row.direction,status:row.status,text:row.text,images,userId:row.user_id,username:row.username,
     replyRequired:row.reply_required === 1,timestamp:row.platform_timestamp};
 }

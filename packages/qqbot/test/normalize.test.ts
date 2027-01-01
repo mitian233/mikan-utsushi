@@ -255,11 +255,70 @@ describe("current QQ message details", () => {
     },
   });
 
+  const download = (id: number) =>
+    `https://multimedia.nt.qq.com.cn/download?appid=0&fileid=sample${id}&rkey=synthetic%2Bkey&spec=0`;
+  const line = (id: number, url = download(id)) =>
+    `[附件${id}] 类型:图片 文件名:示例 ${id}.jpg 尺寸:128x128 大小:1234 URL:${url}`;
+
+  it("extracts multiple quoted photos before display truncation and deduplicates structured attachments", () => {
+    const result = group({ message_type: 103, msg_elements: [{
+      attachments: [{ content_type: "image/jpeg", url: download(1) }],
+      content: ["说明", line(1), line(2), "长".repeat(1050), line(3)].join("\r\n"),
+    }] });
+    expect(result?.images).toMatchObject([1, 2, 3].map(id => ({ url: download(id), quoted: true })));
+    expect(result?.qqDetails?.truncated).toBe(true);
+    expect(result?.qqDetails?.msg_elements?.[0]?.content).toContain("说明");
+    expect(JSON.stringify(result?.qqDetails)).not.toMatch(/rkey|synthetic|download\?/);
+  });
+
+  it("only promotes complete standalone image records inside a quote", () => {
+    expect(group({ content: line(1) })?.images).toEqual([]);
+    expect(group({ message_type: 102, msg_elements: [{ content: line(1) }] })?.images).toEqual([]);
+    const url = download(1);
+    const invalid = [
+      url, "看 " + line(1), line(1) + " 文字", line(1).replace("类型:图片", "类型:文件"),
+      ...[
+        url.replace("https:", "http:"), url.replace(".cn/", ".cn.example.test/"),
+        url.replace(".cn/", ".cn@other.test/"), url.replace("/download", "/other"),
+        url.replace("sample1", "x".repeat(5000)), url.replace("synthetic%2Bkey", ""),
+        url.slice(0, -1), url + "#fragment", url + "&rkey=duplicate",
+      ].map(value => line(1, value)),
+    ];
+    const result = group({ message_type: 103, msg_elements: [{ content: invalid.join("\n") }] });
+    expect(result?.images).toEqual([]);
+    expect(JSON.stringify(result?.qqDetails)).not.toMatch(/rkey|synthetic/);
+  });
+
+  it("redacts repeated, wrapped and boundary-crossing download credentials without losing captions", () => {
+    const repeated = [line(1), "说明第二行", line(1), line(2).replace("&rkey=", "&\nrkey=")].join("\n");
+    const result = group({ message_type: 103, msg_elements: [
+      { content: repeated }, { content: "长".repeat(900) + "\n" + line(3) },
+    ] });
+    expect(result?.images.map(image => image.url)).toEqual([download(1), download(3)]);
+    expect(result?.qqDetails?.msg_elements?.[0]?.content).toContain("说明第二行");
+    expect(JSON.stringify(result?.qqDetails)).not.toMatch(/rkey|synthetic|download\?/);
+  });
+
+  it.each(["128*128", "128 × 128", "128x128"])("accepts QQ display units with dimensions %s", dimensions => {
+    const content = line(1).replace("128x128", dimensions).replace("1234", "1.2 KB");
+    const result = group({ message_type: 103, msg_elements: [{ content }] });
+    expect(result?.images.map(image => image.url)).toEqual([download(1)]);
+  });
+
+  it("limits quoted photos across nested records and keeps direct ones unmarked", () => {
+    const direct = { url: download(1), content_type: "image/jpeg" };
+    const content = Array.from({ length: 12 }, (_, i) => line(i + 1)).join("\n");
+    const result = group({ attachments: [direct], msg_elements: [{ message_type: 103, msg_elements: [{ content }] }] });
+    expect(result?.images[0]).toEqual({ url: direct.url });
+    expect(result?.images.slice(1)).toMatchObject(Array.from({ length: 10 }, (_, i) =>
+      ({ url: download(i + 2), quoted: true })));
+  });
+
   it("keeps direct images first and ignores unrelated forwarded attachments", () => {
     const direct = { url: "https://example.test/direct.png" };
     const quoted = { url: "https://example.test/quoted.png" };
     const msg_elements = [{ attachments: [direct, quoted] }];
-    expect(group({ message_type: 103, attachments: [direct], msg_elements })?.images).toEqual([direct, quoted]);
+    expect(group({ message_type: 103, attachments: [direct], msg_elements })?.images).toEqual([direct, { ...quoted, quoted: true }]);
     expect(group({ message_type: 102, msg_elements })?.images).toEqual([]);
   });
 

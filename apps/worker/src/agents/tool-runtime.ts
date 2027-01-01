@@ -25,7 +25,8 @@ type ConversationRow = {
   direction: "inbound" | "outbound";
   user_id: string | null;
   username: string | null;
-  text: string;
+  text: string | null;
+  images_json: string;
   timestamp: number | null;
   created_at: number;
 };
@@ -35,7 +36,8 @@ type ConversationRecord = {
   direction: "inbound" | "outbound";
   userId: string | null;
   username: string | null;
-  text: string;
+  text: string | null;
+  imageDescriptions?: { index: number; quoted: boolean; description: string }[];
   timestamp: number | null;
   createdAt: number;
 };
@@ -126,7 +128,7 @@ export const MEMORY_TOOL_DEFINITIONS: ModelToolDefinition[] = [
     type: "function",
     function: {
       name: "conversation_search",
-      description: "Search older visible messages in the current QQ conversation. Use this when recent context does not contain the needed details.",
+      description: "Search visible message text and image descriptions in the current QQ conversation. Use this for past images or missing details. imageDescriptions are generated observations, not the author’s words. Index starts at 1 and quoted marks images from a quote.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -613,11 +615,27 @@ export class MemoryToolRuntime implements ToolRuntime {
     if (before !== undefined && after !== undefined && before <= after) throw new Error("before must be greater than after");
     const limit = args.limit ?? CONVERSATION_SEARCH_DEFAULT_LIMIT;
     if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > CONVERSATION_SEARCH_MAX_LIMIT) throw new Error("limit must be an integer between 1 and 30");
-    return this.sql.exec<ConversationRow>(`SELECT id,direction,user_id,username,text,platform_timestamp AS timestamp,created_at FROM qq_messages
-      WHERE status='visible' AND text IS NOT NULL AND (?='' OR text LIKE ? ESCAPE '\\')
-        AND (? IS NULL OR created_at < ?) AND (? IS NULL OR created_at > ?)
-      ORDER BY created_at DESC,id DESC LIMIT ?`,query,`%${escapeLike(query)}%`,before ?? null,before ?? null,after ?? null,after ?? null,limit)
-      .toArray().reverse().map(row=>({id:String(row.id),direction:row.direction,userId:row.user_id,username:row.username,text:row.text,timestamp:row.timestamp,createdAt:row.created_at}));
+    const pattern = `%${escapeLike(query)}%`;
+    return this.sql.exec<ConversationRow>(`SELECT id,direction,user_id,username,text,images_json,platform_timestamp AS timestamp,created_at FROM qq_messages
+      WHERE status='visible' AND (? IS NULL OR created_at < ?) AND (? IS NULL OR created_at > ?)
+        AND (text LIKE ? ESCAPE '\\' OR EXISTS (
+          SELECT 1 FROM json_each(qq_messages.images_json) AS image
+          WHERE image.type='object' AND json_type(image.value,'$.description')='text'
+            AND trim(json_extract(image.value,'$.description')) <> ''
+            AND json_extract(image.value,'$.description') LIKE ? ESCAPE '\\'
+        ))
+      ORDER BY created_at DESC,id DESC LIMIT ?`,before ?? null,before ?? null,after ?? null,after ?? null,pattern,pattern,limit)
+      .toArray().reverse().map(row => {
+        const images: {description?: unknown; quoted?: unknown}[] = JSON.parse(row.images_json);
+        const imageDescriptions = images.flatMap((image, index) =>
+          typeof image?.description === "string" && image.description.trim()
+            ? [{index: index + 1, quoted: image.quoted === true, description: image.description}] : []);
+        return {
+          id: String(row.id), direction: row.direction, userId: row.user_id, username: row.username,
+          text: row.text, timestamp: row.timestamp, createdAt: row.created_at,
+          ...(imageDescriptions.length ? {imageDescriptions} : {}),
+        };
+      });
   }
 
   private optionalTimestamp(value: unknown,name: string): number | undefined {

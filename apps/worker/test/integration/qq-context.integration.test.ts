@@ -121,6 +121,7 @@ it.each([true, false])("handles a group mention quoting an unseen image with vis
       }),
       createModelClient: (): PiCompletionClient => ({ complete: async input => {
         inputs.push(structuredClone(input));
+        if (!input.tools.length) return fixtureCompletion([], "quoted star");
         return fixtureCompletion([fixtureCall("finish_turn", {})]);
       } }),
     });
@@ -134,8 +135,17 @@ it.each([true, false])("handles a group mention quoting an unseen image with vis
     await instance.flushPending();
     await instance.runTurn({ turnId: "1" });
     const prompt = JSON.stringify(inputs[0]!.messages);
+    expect(inputs).toHaveLength(visionEnabled ? 2 : 1);
+    expect(inputs[0]!.tools.length).toBeGreaterThan(0);
+    if (visionEnabled) {
+      expect(inputs[1]!.tools).toEqual([]);
+      expect(JSON.stringify(inputs[1]!.messages)).toContain(url);
+    }
+    expect(prompt).not.toContain("quoted star");
     expect(prompt).toContain("[引用消息] look");
     expect(prompt.includes(url)).toBe(visionEnabled);
+    expect(prompt.includes("image_url")).toBe(visionEnabled);
+    expect(state.storage.sql.exec("SELECT images_json FROM qq_messages WHERE id=1").one().images_json).not.toContain("rkey=");
   });
 });
 

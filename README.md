@@ -9,7 +9,7 @@ Cloudflare Workers + Agents + Pi Durable QQ 群聊/C2C 聊天伙伴运行时。�
 - 每个 `qq:group:{group_openid}` 或 `qq:c2c:{user_openid}` Agent 使用独立 SQLite 状态。
 - Pi Harness 持久保存模型 generation、工具 task 和 submission；通过项目 adapter 调用 OpenAI-compatible Chat Completions。
 - `send_message({content})` 发送后继续执行，用独立的 `finish_turn({})` 结束回合；每轮最多三个发送名额，逐条持久化序号与收据。普通 assistant 文本不发送并触发纠正；发送/结束与其他工具混合的响应整轮拒绝。
-- 支持 vision 图片输入、隔离 Memory、Exa `search_web` 和受限 direct-fetch `read_web`。
+- 支持图片识别、图片描述搜索、隔离 Memory、Exa `search_web` 和受限 direct-fetch `read_web`。
 - 群聊和私聊可选用 Story MCP，通过 `recall_story` 回忆凛世的剧情，通过 `recall_style_examples` 参考说话方式。
 - `qq_context({})` 列出当前会话可用的操作，也能直接用 `qq_context({"action":"group_announcements"})` 查群公告，或在私聊用 `qq_context({"action":"user_info"})` 查好友资料。
 - 群推送开关、角色、权限等变更只更新本群状态，不写入聊天记录或调用模型。入群申请提醒默认关闭。群主或管理员可以在群里对机器人说「开启入群申请提醒」或「关闭入群申请提醒」。开启后由机器人逐条决定是否提醒和怎么说。所需推送见[按功能选择 QQ 事件](docs/deployment.md#按功能选择-qq-事件)。
@@ -42,7 +42,7 @@ cp -n apps/worker/wrangler.example.jsonc apps/worker/wrangler.jsonc
 cp -n .dev.vars.example apps/worker/.dev.vars
 ```
 
-1. 打开 `apps/worker/wrangler.jsonc`，把 `name` 改为自己的 Worker 名称。模板以 DeepSeek 为例，按所用服务填写 `LLM_CHAT_COMPLETIONS_URL` 和 `LLM_MODEL`。如果模型支持图片，可将 `VISION_ENABLED` 设为 `"true"`。
+1. 打开 `apps/worker/wrangler.jsonc`，把 `name` 改为自己的 Worker 名称。模板以 DeepSeek 为例，按所用服务填写 `LLM_CHAT_COMPLETIONS_URL` 和 `LLM_MODEL`。如果模型支持图片，可将 `VISION_ENABLED` 设为 `"true"`。模型直接结合新图片和文字回答。本轮结束后，后台逐张生成可搜索的描述。每张新图通常会多一次模型请求，详见[图片处理与历史搜索](docs/deployment.md#图片处理与历史搜索)。
 2. 在 `apps/worker/.dev.vars` 中填写下方四项凭据，并核对模型地址、名称和图片开关。本地同名变量会覆盖模板中的值。正式上线时按[生产部署清单](docs/deployment.md#3-写入生产-secret)单独设置凭据。
 3. Git 会忽略这两个本地文件。已有机器人请备份并沿用原配置，特别是 `name` 和 `migrations`。测试直接读取示例文件。
 

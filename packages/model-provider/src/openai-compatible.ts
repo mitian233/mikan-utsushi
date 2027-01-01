@@ -220,7 +220,7 @@ function requestBody(
   const body: {
     model: string;
     messages: ModelMessage[];
-    tools: ModelToolDefinition[];
+    tools?: ModelToolDefinition[];
     temperature?: number;
     top_p?: number;
     frequency_penalty?: number;
@@ -228,7 +228,7 @@ function requestBody(
   } = {
     model,
     messages: input.messages,
-    tools: input.tools,
+    ...(input.tools.length ? { tools: input.tools } : {}),
   };
   if (sampling.temperature !== undefined) body.temperature = sampling.temperature;
   if (sampling.topP !== undefined) body.top_p = sampling.topP;

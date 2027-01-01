@@ -437,3 +437,19 @@ describe("OpenAICompatibleClient", () => {
     expect(String(requestedUrl)).toBe(configuredUrl);
   });
 });
+
+it.each(["https://gateway.example/custom", "https://gateway.example/v1/chat/completions"])(
+  "omits tools entirely for an isolated vision request at %s", async (url) => {
+    let sent: unknown;
+    const client = new OpenAICompatibleClient({
+      url, apiKey: "fixture", model: "same-model",
+      fetchFn: async (input, init) => {
+        sent = await new Request(input, init).json();
+        return completionResponse(assistantResponse());
+      },
+    });
+    const image: ModelMessage = {role:"user",content:[{type:"image_url",image_url:{url:"https://example.test/img.jpg"}}]};
+    await client.complete({messages:[image], tools:[]}, new AbortController().signal);
+    expect(sent).toEqual({model:"same-model", messages:[image]});
+  },
+);

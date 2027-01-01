@@ -1,5 +1,6 @@
 import type { ModelContentPart, ModelMessage } from "@mikan-utsushi/model-provider";
 import type { RuntimeConfig } from "../env";
+import type { TurnImage } from "./turn-images";
 import {
   type CharacterCard, composeSystemPrompt, DEFAULT_CHARACTER_CARD, RUNTIME_PROTOCOL, selectLoreEntries,
 } from "../prompts";
@@ -12,7 +13,7 @@ export interface ContextMessage {
   status: ContextMessageStatus;
   kind?: "chat" | "tool" | "audit";
   text?: string | null;
-  images?: ReadonlyArray<{ url: string }>;
+  images?: readonly TurnImage[];
   userId?: string | null;
   username?: string | null;
   replyRequired?: boolean;
@@ -28,6 +29,7 @@ export interface InitialModelMessagesInput {
   systemPrompt?: string;
   runtimeConfig: ContextRuntimeConfig;
   turnMessages: readonly ContextMessage[];
+  followUpImages?: readonly TurnImage[];
   recentVisibleMessages: readonly ContextMessage[];
   chatKind?: "group" | "c2c";
   characterCard?: CharacterCard;
@@ -79,18 +81,29 @@ function memoryLines(memories: InitialModelMessagesInput["preloadedMemories"]): 
   return lines;
 }
 
+// Pending requests from previous deployments may still contain image parts.
+// Never retry those signed URLs as part of a chat completion.
+export function textOnly(message: ModelMessage): ModelMessage {
+  if ((message.role !== "user" && message.role !== "system") || !Array.isArray(message.content)) return message;
+  return { ...message, content: message.content.map(part => part.type === "text" ? part.text : "[图片]").join("\n") };
+}
+
+type CurrentImage = { afterLine: number; url: string };
+
 // Keep message boundaries until the request budget is known. Existing snapshots
 // and reminders are already rendered arrays and have no safely removable history.
 export type ContextSnapshot = ModelMessage[] | {
   prefix: ModelMessage[];
   history: { direction: ContextMessage["direction"]; text: string }[];
   currentLines: string[];
-  images: ModelContentPart[];
+  format?: "turn-images-v1";
+  currentImages?: CurrentImage[];
+  images?: unknown[]; // Pre-upgrade snapshots only.
 };
 
 export function renderContext(snapshot: ContextSnapshot, skip = 0): ModelMessage[] {
-  if (Array.isArray(snapshot)) return snapshot;
-  const messages = [...snapshot.prefix];
+  if (Array.isArray(snapshot)) return snapshot.map(textOnly);
+  const messages = snapshot.prefix.map(textOnly);
   const lines: string[] = [];
   for (const row of snapshot.history.slice(skip)) {
     if (row.direction === "inbound") lines.push(row.text);
@@ -100,32 +113,58 @@ export function renderContext(snapshot: ContextSnapshot, skip = 0): ModelMessage
       messages.push({ role: "assistant", content: row.text });
     }
   }
-  lines.push(...snapshot.currentLines);
-  const { images } = snapshot;
-  const text = lines.join("\n");
-  if (text || images.length) {
-    const content: string | ModelContentPart[] = images.length
-      ? [...(text ? [{ type: "text" as const, text }] : []), ...images]
-      : text;
-    messages.push({ role: "user", content });
+  const parts: ModelContentPart[] = [];
+  let cursor = 0;
+  if (snapshot.format === "turn-images-v1") {
+    for (const image of snapshot.currentImages ?? []) {
+      lines.push(...snapshot.currentLines.slice(cursor, image.afterLine));
+      cursor = image.afterLine;
+      if (lines.length) parts.push({ type: "text", text: lines.join("\n") });
+      lines.length = 0;
+      parts.push({ type: "image_url", image_url: { url: image.url } });
+    }
   }
+  lines.push(...snapshot.currentLines.slice(cursor));
+  if (snapshot.images?.length) lines.push("[图片]");
+  if (parts.length) {
+    if (lines.length) parts.push({ type: "text", text: lines.join("\n") });
+    messages.push({ role: "user", content: parts });
+  } else if (lines.length) messages.push({ role: "user", content: lines.join("\n") });
   return messages;
 }
 
 function appendCurrentTurn(
   lines: string[], current: readonly ContextMessage[], chatKind: InitialModelMessagesInput["chatKind"], vision: boolean,
-): ModelContentPart[] {
-  const images: ModelContentPart[] = [];
+  followUpImages: readonly TurnImage[] = [],
+): CurrentImage[] {
+  const currentImages: CurrentImage[] = [];
+  function appendImages(images: readonly TurnImage[], previous = false) {
+    for (const [index, image] of images.entries()) {
+      const label = previous ? "上轮图片" : image.quoted ? "引用图片" : "图片";
+      if ("url" in image && image.url) {
+        lines.push(`[${label} ${index + 1}]`);
+        currentImages.push({ afterLine: lines.length, url: image.url });
+        continue;
+      }
+      const text = singleLine("description" in image ? image.description ?? "" : "");
+      lines.push(text ? `[${label}描述 ${index + 1}] ${text}` : `[${label} ${index + 1} 无法识别]`);
+    }
+  }
+  if (vision) appendImages(followUpImages, true);
   const scene = chatKind === "group" ? "[群聊]" : chatKind === "c2c" ? "[私聊]" : "";
   for (const message of current) {
-    const urls = vision ? message.images?.filter(image => image.url) ?? [] : [];
-    if (!message.text && !urls.length) continue;
+    const images = message.images ?? [];
+    if (!message.text && !images.length) continue;
     const tag = `${scene}${message.replyRequired ? "[@你]" : ""}`;
     const line = tag ? (message.text ? `${tag} ${message.text}` : tag) : (message.text ?? "");
     if (line) lines.push(line);
-    for (const image of urls) images.push({ type: "image_url", image_url: { url: image.url } });
+    if (!vision && images.length) {
+      if (message.text !== "[图片]") lines.push("[图片]");
+      continue;
+    }
+    appendImages(images);
   }
-  return images;
+  return currentImages;
 }
 
 export function buildInitialModelMessages(input: InitialModelMessagesInput): ModelMessage[] {
@@ -153,8 +192,9 @@ export function buildContextSnapshot(input: InitialModelMessagesInput): ContextS
   const references = [...lore.map(entry => `- ${entry.content}`), ...memoryLines(input.preloadedMemories)];
   if (references.length) lines.push(REFERENCE_HEADER, ...references);
 
-  const images = appendCurrentTurn(lines, current, input.chatKind, input.runtimeConfig.visionEnabled);
-  const snapshot = { prefix: messages, history, currentLines: lines, images };
+  const currentImages = appendCurrentTurn(lines, current, input.chatKind, input.runtimeConfig.visionEnabled, input.followUpImages);
+  const snapshot = { prefix: messages, history, currentLines: lines };
+  if (currentImages.length) return { ...snapshot, format: "turn-images-v1", currentImages };
   return history.length ? snapshot : renderContext(snapshot);
 }
 

@@ -68,9 +68,16 @@ export function normalizeQQMessage(payload: QQWebhookPayload): ChatMessage | nul
 
   const group = payload.t === "GROUP_AT_MESSAGE_CREATE" || payload.t === "GROUP_MESSAGE_CREATE";
   if (!group && payload.t !== "C2C_MESSAGE_CREATE") return null;
-  const qqDetails = messageDetails(data, group);
   const images = normalizeImages(data.attachments);
-  const text = textValue(data.content) ?? (images.length ? undefined : messagePlaceholder(qqDetails));
+  const directCount = images.length;
+  // Reuse the bounded element traversal, keeping signed URLs out of qqDetails.
+  const qqDetails = messageDetails(data, group, attachments => {
+    for (const image of normalizeImages(attachments)) {
+      if (images.length - directCount >= 10) break;
+      if (!images.some(existing => existing.url === image.url)) images.push(image);
+    }
+  });
+  const text = textValue(data.content) ?? (directCount ? undefined : messagePlaceholder(qqDetails));
   const replyId = replyToMessageId(data.message_reference);
   const username = stringValue(author?.username);
   if (!text && images.length === 0) return null;
